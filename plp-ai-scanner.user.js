@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PLP AI Exam Scanner (ស្កេនក្រដាសប្រឡង AI)
 // @namespace    https://plp.moeys.gov.kh/
-// @version      1.0.0
+// @version      1.0.1
 // @description  Multi-page AI exam paper scanner and auto-filler for plp.moeys.gov.kh (iOS Safari Userscripts & Android Firefox Tampermonkey)
 // @match        https://plp.moeys.gov.kh/*
 // @downloadURL  https://raw.githubusercontent.com/molikaleak/plp-ai-scanner/main/plp-ai-scanner.user.js
@@ -28,8 +28,8 @@
     FILL_DATE: 'plp_ai_fill_date',
   };
 
-  const DEFAULT_MODEL = 'gemini-3.8-flash';
-  const FALLBACK_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+  const DEFAULT_MODEL = 'gemini-4-hydrogen';
+  const FALLBACK_MODELS = ['gemini-4-hydrogen', 'gemini-helium', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
   const CHOICES = ['ក', 'ខ', 'គ', 'ឃ'];
   const LATIN_TO_KHMER = { A: 'ក', B: 'ខ', C: 'គ', D: 'ឃ', a: 'ក', b: 'ខ', c: 'គ', d: 'ឃ' };
   const KHMER_DIGITS = { '០': '0', '១': '1', '២': '2', '៣': '3', '៤': '4', '៥': '5', '៦': '6', '៧': '7', '៨': '8', '៩': '9' };
@@ -743,8 +743,10 @@ Return STRICT JSON matching this exact schema:
     const body = {
       contents: [{ role: 'user', parts }],
       generationConfig: {
-        temperature: 0.1,
         responseMimeType: 'application/json',
+        thinkingConfig: {
+          thinkingLevel: 'low',
+        },
       },
     };
 
@@ -772,7 +774,11 @@ Return STRICT JSON matching this exact schema:
         }
 
         const data = JSON.parse(res.text);
-        const rawText = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+        const rawText =
+          data?.candidates?.[0]?.content?.parts
+            ?.filter((p) => !p.thought)
+            .map((p) => p.text || '')
+            .join('') || '';
         const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
         const parsed = JSON.parse(cleaned);
 
@@ -1094,9 +1100,10 @@ Return STRICT JSON matching this exact schema:
                 <input id="plp-ai-apikey-input" class="plp-ai-input" type="password" placeholder="Paste your Gemini API key here..." autocomplete="off" />
                 <label class="plp-ai-label">🤖 Gemini Model</label>
                 <select id="plp-ai-model-select" class="plp-ai-select">
-                  <option value="gemini-3.8-flash">gemini-3.8-flash (Recommended - Best Accuracy)</option>
-                  <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fast / Fallback)</option>
-                  <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Lightweight)</option>
+                  <option value="gemini-4-hydrogen">gemini-4-hydrogen (Recommended - Gemini 4)</option>
+                  <option value="gemini-helium">gemini-helium (Fast Gemini 4)</option>
+                  <option value="gemini-3.8-flash">gemini-3.8-flash (Fallback)</option>
+                  <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fast / Lite)</option>
                 </select>
                 <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin-bottom:10px;">
                   <input id="plp-ai-filldate-chk" type="checkbox" checked />
