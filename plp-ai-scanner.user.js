@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PLP AI Exam Scanner (ស្កេនក្រដាសប្រឡង AI)
 // @namespace    https://plp.moeys.gov.kh/
-// @version      1.1.1
+// @version      1.2.0
 // @description  Multi-page AI exam paper scanner and auto-filler for plp.moeys.gov.kh (OpenAI ChatGPT, Gemini, Claude — iOS Safari & Android Firefox)
 // @match        https://plp.moeys.gov.kh/*
 // @downloadURL  https://raw.githubusercontent.com/molikaleak/plp-ai-scanner/main/plp-ai-scanner.user.js
@@ -213,28 +213,193 @@
     });
   }
 
+  // ---------------- Subject Routing & Auto-Discovery ----------------
+
+  const SUBJECT_ROUTES_KEY = 'plp_ai_subject_routes_v1';
+  const PENDING_FILL_KEY = 'plp_ai_pending_fill_v1';
+
+  const SUBJECT_CATALOG = [
+    { id: 'khmer', label: 'ភាសាខ្មែរ (Khmer)', keywords: ['ភាសាខ្មែរ', 'ខ្មែរ', 'khmer'] },
+    { id: 'math', label: 'គណិតវិទ្យា (Math)', keywords: ['គណិតវិទ្យា', 'គណិត', 'math'] },
+    { id: 'history', label: 'ប្រវត្តិវិទ្យា / សិក្សាសង្គម (History / Social)', keywords: ['ប្រវត្តិវិទ្យា', 'សិក្សាសង្គម', 'ភូមិវិទ្យា', 'សីលធម៌', 'history', 'social'] },
+    { id: 'science', label: 'វិទ្យាសាស្ត្រ (Science)', keywords: ['វិទ្យាសាស្ត្រ', 'science'] },
+    { id: 'english', label: 'ភាសាអង់គ្លេស (English)', keywords: ['ភាសាអង់គ្លេស', 'អង់គ្លេស', 'english'] },
+  ];
+
+  function detectSubjectIdFromText(text) {
+    const low = String(text || '').toLowerCase();
+    for (const s of SUBJECT_CATALOG) {
+      if (s.keywords.some((kw) => low.includes(kw.toLowerCase()))) return s.id;
+    }
+    return null;
+  }
+
+  function getSubjectLabel(subjectId) {
+    const found = SUBJECT_CATALOG.find((s) => s.id === subjectId);
+    return found ? found.label : subjectId || '';
+  }
+
+  function loadSubjectRoutes() {
+    try {
+      const raw = localStorage.getItem(SUBJECT_ROUTES_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function saveSubjectRoute(subjectId, path) {
+    if (!subjectId || !path || !path.includes('/paper-answers/')) return;
+    const routes = loadSubjectRoutes();
+    routes[subjectId] = path;
+    try {
+      localStorage.setItem(SUBJECT_ROUTES_KEY, JSON.stringify(routes));
+    } catch (_) {}
+  }
+
+  function getCurrentPageSubjectId() {
+    const routes = loadSubjectRoutes();
+    const curPath = getExamBasePath();
+    for (const [sid, p] of Object.entries(routes)) {
+      if (p === curPath) return sid;
+    }
+    // Try inferring from headings on the current page
+    const headings = Array.from(document.querySelectorAll('h1, h2, h3, header, nav, [class*="title"], [class*="header"]'))
+      .filter((el) => !el.closest('#plp-ai-root') && isVisible(el))
+      .map((el) => el.textContent || '')
+      .join(' ');
+    return detectSubjectIdFromText(headings);
+  }
+
+  function discoverSubjectLinksFromDom() {
+    // Scan links pointing to /paper-answers/... on class/subject overview screens
+    const links = Array.from(document.querySelectorAll('a[href*="/paper-answers/"]'));
+    for (const a of links) {
+      if (a.closest('#plp-ai-root')) continue;
+      try {
+        const u = new URL(a.getAttribute('href'), location.href);
+        const m = u.pathname.match(/^(\/paper-answers\/[^/]+)/);
+        if (!m) continue;
+        const text = (a.innerText || a.textContent || '') + ' ' + (a.parentElement?.innerText || '');
+        const sid = detectSubjectIdFromText(text);
+        if (sid) saveSubjectRoute(sid, m[1]);
+      } catch (_) {}
+    }
+  }
+
+  function savePendingFill(payload) {
+    try {
+      sessionStorage.setItem(PENDING_FILL_KEY, JSON.stringify({ ...payload, savedAt: Date.now() }));
+    } catch (_) {}
+  }
+
+  function consumePendingFill() {
+    try {
+      const raw = sessionStorage.getItem(PENDING_FILL_KEY);
+      if (!raw) return null;
+      sessionStorage.removeItem(PENDING_FILL_KEY);
+      const parsed = JSON.parse(raw);
+      // Expire after 3 minutes so stale fills never fire unexpectedly
+      if (Date.now() - (parsed.savedAt || 0) > 180000) return null;
+      return parsed;
+    } catch (_) {
+      return null;
+    }
+  }
+
   // ---------------- DOM Detection for plp.moeys.gov.kh ----------------
 
-  const ROSTER_CACHE_KEY = 'plp_ai_roster_cache_v1';
+  const ROSTER_CACHE_KEY = 'plp_ai_roster_cache_v2';
+  const ROSTER_LAST_KEY = 'plp_ai_roster_last_v2';
+  const studentStatusMap = new Map(); // name -> "0/35" | "បានបញ្ជូន"
+
+  function getExamBasePath() {
+    const m = location.pathname.match(/^(\/paper-answers\/[^/]+)/);
+    return m ? m[1] : location.pathname;
+  }
 
   function getRosterCacheKey() {
-    return ROSTER_CACHE_KEY + ':' + location.pathname;
+    return ROSTER_CACHE_KEY + ':' + getExamBasePath();
   }
 
   function saveRosterCache(names) {
     if (!names || !names.length) return;
+    const cleaned = names.map(normalizeName).filter((n) => n.length >= 2 && n.length <= 60 && !IGNORE_UI_TEXTS.has(n));
+    if (!cleaned.length) return;
+    const merged = Array.from(new Set([...loadRosterCache(), ...cleaned]));
     try {
-      sessionStorage.setItem(getRosterCacheKey(), JSON.stringify(Array.from(new Set(names))));
+      const json = JSON.stringify(merged);
+      sessionStorage.setItem(getRosterCacheKey(), json);
+      localStorage.setItem(getRosterCacheKey(), json);
+      localStorage.setItem(ROSTER_LAST_KEY, json);
     } catch (_) {}
   }
 
   function loadRosterCache() {
-    try {
-      const raw = sessionStorage.getItem(getRosterCacheKey());
-      return raw ? JSON.parse(raw) : [];
-    } catch (_) {
-      return [];
+    for (const store of [sessionStorage, localStorage]) {
+      try {
+        const raw = store.getItem(getRosterCacheKey());
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed) && parsed.length) return parsed;
+        }
+      } catch (_) {}
     }
+    try {
+      const fallbackRaw = localStorage.getItem(ROSTER_LAST_KEY);
+      if (fallbackRaw) {
+        const parsed = JSON.parse(fallbackRaw);
+        if (Array.isArray(parsed) && parsed.length) return parsed;
+      }
+    } catch (_) {}
+    return [];
+  }
+
+  function harvestRosterFromJsonText(rawJsonText) {
+    if (!rawJsonText || rawJsonText.length < 10) return;
+    if (!/[\u1780-\u17FF]/.test(rawJsonText)) return; // Must contain Khmer text
+    try {
+      const data = JSON.parse(rawJsonText);
+      const found = [];
+      const visit = (node, depth) => {
+        if (!node || depth > 6) return;
+        if (Array.isArray(node)) {
+          for (const item of node) visit(item, depth + 1);
+          return;
+        }
+        if (typeof node === 'object') {
+          let candidate = '';
+          if (typeof node.student_name === 'string') candidate = node.student_name;
+          else if (typeof node.full_name === 'string') candidate = node.full_name;
+          else if (typeof node.khmer_name === 'string') candidate = node.khmer_name;
+          else if (typeof node.name_kh === 'string') candidate = node.name_kh;
+          else if (typeof node.last_name === 'string' && typeof node.first_name === 'string') {
+            candidate = `${node.last_name} ${node.first_name}`;
+          } else if (
+            typeof node.name === 'string' &&
+            ('student_id' in node || 'studentId' in node || 'submitted' in node || 'answers' in node || 'score' in node || 'gender' in node)
+          ) {
+            candidate = node.name;
+          }
+          if (candidate && /[\u1780-\u17FF]/.test(candidate)) {
+            const clean = normalizeName(candidate);
+            if (clean.length >= 2 && clean.length <= 50 && !IGNORE_UI_TEXTS.has(clean)) {
+              found.push(clean);
+              if (node.submitted === true || node.is_submitted === true || node.status === 'submitted') {
+                studentStatusMap.set(clean, 'បានបញ្ជូន');
+              }
+            }
+          }
+          for (const val of Object.values(node)) {
+            if (val && typeof val === 'object') visit(val, depth + 1);
+          }
+        }
+      };
+      visit(data, 0);
+      if (found.length >= 2) {
+        saveRosterCache(found);
+      }
+    } catch (_) {}
   }
 
   const IGNORE_UI_TEXTS = new Set([
@@ -363,18 +528,21 @@
 
     for (const el of allEls) {
       if (el.closest('#plp-ai-root')) continue;
-      if (el.children.length > 1) continue;
+      if (el.children.length > 2) continue;
       if (!isVisible(el)) continue;
+
+      const badgeRect = el.getBoundingClientRect();
+      if (badgeRect.width > 160) continue;
 
       const txt = normalizeDigits((el.textContent || '').trim());
       const isStatusBadge = txt === 'បានបញ្ជូន' || /^\d{1,3}\s*\/\s*\d{1,3}$/.test(txt);
       if (!isStatusBadge) continue;
 
-      // Walk up 1-3 levels to find the clickable student row
+      // Walk up 1-4 levels to find the clickable student row
       let container = el.parentElement;
-      for (let depth = 0; depth < 3 && container && container !== document.body; depth++) {
+      for (let depth = 0; depth < 4 && container && container !== document.body; depth++) {
         const rect = container.getBoundingClientRect();
-        if (rect.width >= 200 && rect.height >= 32 && rect.height <= 100) {
+        if (rect.width >= 160 && rect.height >= 30 && rect.height <= 110) {
           const fullText = normalizeName(container.innerText || container.textContent || '');
           const nameCandidate = normalizeName(
             fullText
@@ -388,7 +556,6 @@
             !IGNORE_UI_TEXTS.has(nameCandidate) &&
             !seenContainers.has(container)
           ) {
-            // Check if this is the top dropdown selector on the answer screen (has < and > sibling arrows or select)
             const isDropdownTrigger =
               container.tagName === 'SELECT' ||
               Boolean(container.closest('select')) ||
@@ -396,6 +563,7 @@
               container.getAttribute('aria-haspopup') === 'listbox';
 
             seenContainers.add(container);
+            studentStatusMap.set(nameCandidate, txt);
             rows.push({
               name: nameCandidate,
               status: txt,
@@ -421,49 +589,47 @@
 
     let currentStudent = null;
     let studentDropdownEl = null;
-    let rosterNames = [];
+    const mergedSet = new Set();
 
     // Check native <select> first
     const selects = Array.from(document.querySelectorAll('select')).filter(isVisible);
     for (const sel of selects) {
       const opts = Array.from(sel.options)
-        .map((o) => normalizeName(o.textContent.replace(/\d{1,3}\s*\/\s*\d{1,3}/g, '')))
+        .map((o) => normalizeName(o.textContent.replace(/បានបញ្ជូន/g, '').replace(/\d{1,3}\s*\/\s*\d{1,3}/g, '')))
         .filter((t) => t.length >= 2 && !IGNORE_UI_TEXTS.has(t));
       if (opts.length >= 2) {
-        rosterNames = opts;
+        opts.forEach((n) => mergedSet.add(n));
         studentDropdownEl = sel;
         const selectedOpt = sel.options[sel.selectedIndex];
         if (selectedOpt) {
-          currentStudent = normalizeName(selectedOpt.textContent.replace(/\d{1,3}\s*\/\s*\d{1,3}/g, ''));
+          currentStudent = normalizeName(
+            selectedOpt.textContent.replace(/បានបញ្ជូន/g, '').replace(/\d{1,3}\s*\/\s*\d{1,3}/g, '')
+          );
         }
         break;
       }
     }
 
     if (isAnswerPage) {
-      // On Answer Page (photo-4.png), the single top row with "name 0/35" is the active student selector
       if (!currentStudent && studentRows.length > 0) {
         const topItem = studentRows[0];
         currentStudent = topItem.name;
         studentDropdownEl = topItem.el;
       }
-      if (rosterNames.length === 0) {
-        rosterNames = loadRosterCache();
-      }
-      if (currentStudent && !rosterNames.includes(currentStudent)) {
-        rosterNames = [currentStudent, ...rosterNames];
-      }
+      if (currentStudent) mergedSet.add(currentStudent);
+      for (const n of loadRosterCache()) mergedSet.add(n);
     } else {
-      // On Student List Page (photo-5.png), all rows are students
-      rosterNames = studentRows.map((r) => r.name);
-      if (rosterNames.length > 0) {
-        saveRosterCache(rosterNames);
-      } else {
-        rosterNames = loadRosterCache();
+      const visibleNames = studentRows.map((r) => r.name);
+      visibleNames.forEach((n) => mergedSet.add(n));
+      if (visibleNames.length > 0) {
+        saveRosterCache(visibleNames);
       }
+      for (const n of loadRosterCache()) mergedSet.add(n);
     }
 
-    // Detect total questions from "0/35" badge if present
+    const rosterNames = Array.from(mergedSet);
+    if (rosterNames.length >= 2) saveRosterCache(rosterNames);
+
     let totalQuestions = questionRows.length || 35;
     for (const r of studentRows) {
       const m = r.status.match(/\/\s*(\d{1,3})/);
@@ -482,6 +648,47 @@
       rosterNames,
       totalQuestions,
     };
+  }
+
+  async function loadRosterFromPageDropdown() {
+    const ctx = getPageContext();
+    if (!ctx.studentDropdownEl || ctx.studentDropdownEl.tagName === 'SELECT') {
+      return ctx.rosterNames;
+    }
+    try {
+      // Briefly open the website's custom student dropdown, scrape all options, and close it
+      ctx.studentDropdownEl.click();
+      await sleep(400);
+      const scraped = [];
+      const items = Array.from(document.querySelectorAll('[role="option"], [role="menuitem"], li, button, div')).filter(isVisible);
+      for (const el of items) {
+        if (el.closest('#plp-ai-root')) continue;
+        if (el === ctx.studentDropdownEl || el.contains(ctx.studentDropdownEl)) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.height < 24 || rect.height > 80 || rect.width < 120) continue;
+        const raw = normalizeName(el.innerText || el.textContent || '');
+        const hasBadge = raw.includes('បានបញ្ជូន') || /\d{1,3}\s*\/\s*\d{1,3}/.test(raw);
+        if (!hasBadge) continue;
+        const statusMatch = raw.match(/បានបញ្ជូន|\d{1,3}\s*\/\s*\d{1,3}/);
+        const name = normalizeName(
+          raw
+            .replace(/បានបញ្ជូន/g, '')
+            .replace(/\d{1,3}\s*\/\s*\d{1,3}/g, '')
+            .replace(/[<>▾▼⌄›»✓✔]/g, '')
+        );
+        if (name.length >= 2 && name.length <= 50 && !IGNORE_UI_TEXTS.has(name)) {
+          scraped.push(name);
+          if (statusMatch) studentStatusMap.set(name, normalizeDigits(statusMatch[0]));
+        }
+      }
+      // Close dropdown cleanly
+      ctx.studentDropdownEl.click();
+      await sleep(150);
+      if (scraped.length > 0) {
+        saveRosterCache(scraped);
+      }
+    } catch (_) {}
+    return getPageContext().rosterNames;
   }
 
   function findDateInput() {
@@ -583,7 +790,12 @@
 
   async function selectStudentOnPage(targetStudentName) {
     const ctx = getPageContext();
-    if (!targetStudentName) return { ok: true, switched: false };
+    if (!targetStudentName || targetStudentName === '__CURRENT__') {
+      if (!ctx.isAnswerPage) {
+        return { ok: false, reason: 'សូមបើកទំព័រ «បញ្ចូលចម្លើយ» របស់សិស្សជាមុន ឬជ្រើសឈ្មោះសិស្សពីបញ្ជីខាងក្រោម រួចចុចបំពេញម្តងទៀត។' };
+      }
+      return { ok: true, switched: false };
+    }
 
     // Already on this student's answer page?
     if (ctx.isAnswerPage && ctx.currentStudent && normalizeName(ctx.currentStudent) === normalizeName(targetStudentName)) {
@@ -592,17 +804,31 @@
 
     // Case 1: We are on the Student List page (photo-5.png) -> click the student row
     if (!ctx.isAnswerPage) {
-      const matched = ctx.studentRows.find((r) => normalizeName(r.name) === normalizeName(targetStudentName));
+      let matched = ctx.studentRows.find((r) => normalizeName(r.name) === normalizeName(targetStudentName));
+      if (!matched && ctx.studentRows.length > 0) {
+        const fuzzyName = findBestStudentInList(
+          targetStudentName,
+          ctx.studentRows.map((r) => r.name)
+        );
+        if (fuzzyName) {
+          matched = ctx.studentRows.find((r) => normalizeName(r.name) === normalizeName(fuzzyName));
+        }
+      }
       if (matched) {
         matched.el.scrollIntoView({ behavior: 'instant', block: 'center' });
         matched.el.click();
-        // Wait up to 4 seconds for the answer grid to appear
         for (let i = 0; i < 20; i++) {
           await sleep(200);
           if (findQuestionRows().length >= 4) return { ok: true, switched: true };
         }
       }
-      return { ok: false, reason: `រកមិនឃើញឈ្មោះ «${targetStudentName}» ក្នុងបញ្ជីសិស្សទេ` };
+      if (ctx.studentRows.length === 0) {
+        return {
+          ok: false,
+          reason: `សូមចូលទៅទំព័រ «បញ្ចូលចម្លើយ» នៃមុខវិជ្ជាជាមុន រួចចុចបំពេញម្តងទៀត (ចម្លើយទាំង 35 ត្រូវបានរក្សាទុកមិនបាច់ស្កេនម្តងទៀតទេ)`,
+        };
+      }
+      return { ok: false, reason: `រកមិនឃើញឈ្មោះ «${targetStudentName}» ក្នុងបញ្ជីសិស្សទេ — សូមជ្រើសឈ្មោះសិស្សពីប្រអប់ជ្រើសរើសខាងក្រោម` };
     }
 
     // Case 2: We are on an Answer Page for a DIFFERENT student -> try native <select> or custom dropdown
@@ -617,29 +843,30 @@
           return { ok: true, switched: true };
         }
       } else {
-        // Custom dropdown button: click it, wait for listbox/options, click matching option
         ctx.studentDropdownEl.click();
-        await sleep(350);
-        const allItems = Array.from(document.querySelectorAll('[role="option"], li, button, div')).filter(isVisible);
+        await sleep(380);
+        const allItems = Array.from(document.querySelectorAll('[role="option"], [role="menuitem"], li, button, div')).filter(isVisible);
+        const normTarget = normalizeName(targetStudentName);
         const optEl = allItems.find((el) => {
           if (el.closest('#plp-ai-root')) return false;
           if (el === ctx.studentDropdownEl || el.contains(ctx.studentDropdownEl)) return false;
           const t = normalizeName(el.textContent || '');
-          return t.startsWith(normalizeName(targetStudentName)) && t.length <= targetStudentName.length + 15;
+          return t.includes(normTarget) && t.length <= normTarget.length + 22;
         });
         if (optEl) {
           optEl.click();
           await sleep(450);
           return { ok: true, switched: true };
         }
+        // Close dropdown if nothing matched
+        ctx.studentDropdownEl.click();
       }
     }
 
-    return { ok: false, reason: `សូមជ្រើសរើសសិស្ស «${targetStudentName}» ជាមុន រួចចុចបំពេញម្តងទៀត` };
+    return { ok: false, reason: `សូមជ្រើសរើសសិស្ស «${targetStudentName}» នៅលើគេហទំព័រជាមុន ឬជ្រើស «📌 បំពេញសិស្សកំពុងបើក» ក្នុងប្រអប់ខាងក្រោម` };
   }
 
   async function fillAnswersOnPage(scanResult, shouldFillDate) {
-    // 1. Switch to matched student if needed
     if (scanResult.matched_student) {
       const nav = await selectStudentOnPage(scanResult.matched_student);
       if (!nav.ok) {
@@ -703,22 +930,24 @@
 
   // ---------------- Gemini Vision API Call ----------------
 
-  function buildPrompt(rosterNames, totalQuestions) {
+  function buildPrompt(rosterNames, totalQuestions, selectedSubjectLabel) {
     const rosterSection =
       rosterNames && rosterNames.length > 0
         ? `STUDENT ROSTER FROM WEBSITE (pick the EXACT matching Khmer string from this list if it matches the handwritten name on Page 1):\n${JSON.stringify(rosterNames, null, 2)}`
         : 'STUDENT ROSTER: (not available on this screen — transcribe the handwritten Khmer name accurately).';
+    const subjectHint = selectedSubjectLabel ? `\nSELECTED SUBJECT HINT: ${selectedSubjectLabel}` : '';
 
     return `You are an ultra-accurate optical mark reader (OMR) for Cambodian Ministry of Education (MoEYS PLP) multiple-choice exam papers written in Khmer.
 The exam has up to ${totalQuestions} numbered questions across 1 or more uploaded photos (often printed in 2 columns per page).
 Each question has 4 printed circular bubbles labeled with Khmer letters: ក, ខ, គ, ឃ (corresponding to A, B, C, D).
 
-${rosterSection}
+${rosterSection}${subjectHint}
 
 CRITICAL LAYOUT & ACCURACY RULES:
 1. Header on Page 1 (if present in the photos):
    - Read the handwritten student name next to "នាមត្រកូល និងនាមខ្លួន".
    - If STUDENT ROSTER is provided, match it to the EXACT string in the roster (Khmer handwriting can make letters like វ/ផ, រ/វ, ទ/ត, ី/ិ look similar — always choose the closest real student from the roster).
+   - Read the printed subject next to "វិញ្ញាសា" (e.g. "ភាសាខ្មែរ", "គណិតវិទ្យា", "វិទ្យាសាស្ត្រ", "ប្រវត្តិវិទ្យា", "សិក្សាសង្គម", "ភាសាអង់គ្លេស"). If not visible, return null.
    - Read the exam date next to "សម័យប្រឡង" and format as "DD/MM/YYYY" (e.g. "28/12/2026"). If not visible, return null.
 2. Recognize the 3 exact MoEYS bubble layouts so you NEVER swap ខ and គ:
    - Horizontal row (1x4):  (ក) ...   (ខ) ...   (គ) ...   (ឃ) ...   from left to right.
@@ -738,6 +967,7 @@ Return STRICT JSON matching this exact schema:
   "handwritten_name": "string or null",
   "matched_student": "exact string from roster if provided, otherwise handwritten_name, or null",
   "match_confidence": "high | medium | low",
+  "subject": "Khmer subject name printed next to វិញ្ញាសា, or null",
   "exam_date": "DD/MM/YYYY or null",
   "answers": {
     "1": "ក | ខ | គ | ឃ | null",
@@ -772,11 +1002,15 @@ Return STRICT JSON matching this exact schema:
       if (exactOrFuzzy) matched = exactOrFuzzy;
     }
 
+    const detectedSubjectId = detectSubjectIdFromText(parsed.subject || '');
+
     return {
       modelUsed: model,
       handwritten_name: parsed.handwritten_name || null,
       matched_student: matched,
       match_confidence: parsed.match_confidence || 'medium',
+      subject: parsed.subject || null,
+      detected_subject_id: detectedSubjectId,
       exam_date: parsed.exam_date || null,
       answers: normAnswers,
       uncertain_questions: Array.isArray(parsed.uncertain_questions)
@@ -915,7 +1149,7 @@ Return STRICT JSON matching this exact schema:
     );
   }
 
-  async function callGeminiScan(images, rosterNames, totalQuestions, onStatus) {
+  async function callGeminiScan(images, rosterNames, totalQuestions, onStatus, selectedSubjectLabel = '') {
     const apiKey = (await storageGet(STORAGE_KEYS.API_KEY, '')).trim();
     if (!apiKey) {
       throw new Error('NO_API_KEY');
@@ -931,7 +1165,7 @@ Return STRICT JSON matching this exact schema:
     }
 
     const modelsToTry = Array.from(new Set([savedModel, ...providerDefaults]));
-    const promptText = buildPrompt(rosterNames, totalQuestions);
+    const promptText = buildPrompt(rosterNames, totalQuestions, selectedSubjectLabel);
 
     let lastError = null;
     for (let i = 0; i < modelsToTry.length; i++) {
@@ -974,6 +1208,9 @@ Return STRICT JSON matching this exact schema:
 
     window.addEventListener('__plp_api_log', (e) => {
       if (!e || !e.detail) return;
+      if (e.detail.fullRes) {
+        harvestRosterFromJsonText(e.detail.fullRes);
+      }
       recentApiLogs.push({
         t: new Date().toISOString().slice(11, 19),
         method: e.detail.method || 'GET',
@@ -1013,7 +1250,7 @@ Return STRICT JSON matching this exact schema:
                 p.then(function(res) {
                   try {
                     res.clone().text().then(function(txt) {
-                      emit({ method: method, path: path, status: res.status, req: reqBody, res: txt.slice(0, 1200) });
+                      emit({ method: method, path: path, status: res.status, req: reqBody, res: txt.slice(0, 1200), fullRes: txt.slice(0, 80000) });
                     }).catch(function() {});
                   } catch (_) {}
                 }).catch(function() {});
@@ -1034,8 +1271,8 @@ Return STRICT JSON matching this exact schema:
               var reqStr = typeof body === 'string' ? body.slice(0, 1200) : '';
               self.addEventListener('loadend', function() {
                 try {
-                  var txt = typeof self.responseText === 'string' ? self.responseText.slice(0, 1200) : '';
-                  emit({ method: self.__plpMethod || 'GET', path: self.__plpPath, status: self.status, req: reqStr, res: txt });
+                  var fullTxt = typeof self.responseText === 'string' ? self.responseText : '';
+                  emit({ method: self.__plpMethod || 'GET', path: self.__plpPath, status: self.status, req: reqStr, res: fullTxt.slice(0, 1200), fullRes: fullTxt.slice(0, 80000) });
                 } catch (_) {}
               });
             }
@@ -1377,6 +1614,21 @@ Return STRICT JSON matching this exact schema:
               <div id="plp-ai-context-bar" class="plp-ai-hint" style="margin-bottom:8px;"></div>
 
               <div class="plp-ai-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                  <label class="plp-ai-label" style="margin:0;">📚 មុខវិជ្ជា (Subject)</label>
+                  <button id="plp-ai-link-subject-btn" class="plp-ai-btn plp-ai-btn-outline" style="flex:0;padding:4px 9px;font-size:12px;" type="button">📍 ភ្ជាប់ទំព័រនេះ</button>
+                </div>
+                <select id="plp-ai-subject-select" class="plp-ai-select" style="margin-bottom:8px;"></select>
+
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                  <label class="plp-ai-label" style="margin:0;">👤 ជ្រើសរើសសិស្ស (Student)</label>
+                  <button id="plp-ai-refresh-roster-btn" class="plp-ai-btn plp-ai-btn-outline" style="flex:0;padding:4px 9px;font-size:12px;" type="button">🔄 ទាញបញ្ជី</button>
+                </div>
+                <select id="plp-ai-pre-student-select" class="plp-ai-select" style="margin-bottom:2px;"></select>
+                <div id="plp-ai-roster-hint" class="plp-ai-hint"></div>
+              </div>
+
+              <div class="plp-ai-card">
                 <div class="plp-ai-label" style="margin-bottom:8px;">១. ថត ឬជ្រើសរូបក្រដាសប្រឡង (អាចដាក់ច្រើនទំព័រ)</div>
                 <div class="plp-ai-row">
                   <button id="plp-ai-cam-btn" class="plp-ai-btn plp-ai-btn-primary" type="button">📷 ថតទំព័រ</button>
@@ -1400,7 +1652,10 @@ Return STRICT JSON matching this exact schema:
 
               <!-- Scan Result Preview -->
               <div id="plp-ai-result-card" class="plp-ai-card" style="display:none;margin-top:12px;">
-                <div class="plp-ai-label">👤 សិស្សដែលរកឃើញ (Student)</div>
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                  <label class="plp-ai-label" style="margin:0;">👤 សិស្សសម្រាប់បំពេញ (Student)</label>
+                  <button id="plp-ai-refresh-roster-btn-2" class="plp-ai-btn plp-ai-btn-outline" style="flex:0;padding:4px 9px;font-size:12px;" type="button">🔄 ទាញបញ្ជី</button>
+                </div>
                 <select id="plp-ai-student-select" class="plp-ai-select"></select>
                 <div id="plp-ai-student-meta" class="plp-ai-hint" style="margin-top:-6px;margin-bottom:8px;"></div>
                 <div id="plp-ai-mismatch-warn" class="plp-ai-status warn" style="margin-bottom:8px;"></div>
@@ -1474,60 +1729,183 @@ Return STRICT JSON matching this exact schema:
     });
   }
 
-  function renderResultCard(result, ctx) {
-    const card = document.getElementById('plp-ai-result-card');
-    const sel = document.getElementById('plp-ai-student-select');
-    const meta = document.getElementById('plp-ai-student-meta');
-    const warn = document.getElementById('plp-ai-mismatch-warn');
-    const summary = document.getElementById('plp-ai-ans-summary');
-    const grid = document.getElementById('plp-ai-ans-grid');
+  function populateStudentDropdown(selEl, ctx, opts = {}) {
+    if (!selEl) return;
+    const { includeAuto = false, selectedValue = null, extraName = null } = opts;
+    selEl.innerHTML = '';
 
-    // Populate student selector
-    sel.innerHTML = '';
-    const optionsList = Array.from(
+    if (includeAuto) {
+      const autoOpt = document.createElement('option');
+      autoOpt.value = '__AUTO__';
+      autoOpt.textContent = '✨ ស្វ័យប្រវត្តិ (AI អានឈ្មោះពីក្រដាស)';
+      selEl.appendChild(autoOpt);
+    }
+
+    if (ctx.isAnswerPage) {
+      const curOpt = document.createElement('option');
+      curOpt.value = '__CURRENT__';
+      curOpt.textContent = ctx.currentStudent
+        ? `📌 បំពេញសិស្សកំពុងបើក (${ctx.currentStudent})`
+        : '📌 បំពេញសិស្សកំពុងបើក (Current Student)';
+      selEl.appendChild(curOpt);
+    }
+
+    const allNames = Array.from(
       new Set([
-        ...(result.matched_student ? [result.matched_student] : []),
         ...(ctx.currentStudent ? [ctx.currentStudent] : []),
         ...ctx.rosterNames,
       ])
     );
 
-    if (optionsList.length === 0) {
-      const opt = document.createElement('option');
-      opt.value = '';
-      opt.textContent = result.handwritten_name || '(សិស្សបច្ចុប្បន្ន / Current Student)';
-      sel.appendChild(opt);
-    } else {
-      for (const name of optionsList) {
+    const pending = [];
+    const submitted = [];
+    const unknown = [];
+
+    for (const name of allNames) {
+      const st = studentStatusMap.get(name) || '';
+      if (st === 'បានបញ្ជូន') submitted.push({ name, st });
+      else if (st) pending.push({ name, st });
+      else unknown.push({ name, st: '' });
+    }
+
+    const appendGroup = (label, list) => {
+      if (!list.length) return;
+      const grp = document.createElement('optgroup');
+      grp.label = label;
+      for (const item of list) {
         const opt = document.createElement('option');
-        opt.value = name;
-        opt.textContent = name;
-        if (result.matched_student && normalizeName(name) === normalizeName(result.matched_student)) {
-          opt.selected = true;
-        }
-        sel.appendChild(opt);
+        opt.value = item.name;
+        opt.textContent = item.st ? `${item.name}  (${item.st})` : item.name;
+        grp.appendChild(opt);
+      }
+      selEl.appendChild(grp);
+    };
+
+    appendGroup('⏳ មិនទាន់បញ្ជូន (Pending)', pending);
+    appendGroup('📋 បញ្ជីសិស្ស (Students)', unknown);
+    appendGroup('✅ បានបញ្ជូនហើយ (Submitted)', submitted);
+
+    if (extraName && !allNames.some((n) => normalizeName(n) === normalizeName(extraName))) {
+      const extraOpt = document.createElement('option');
+      extraOpt.value = extraName;
+      extraOpt.textContent = `✍️ ${extraName} (អានពីក្រដាស)`;
+      selEl.appendChild(extraOpt);
+    }
+
+    if (selEl.options.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '__CURRENT__';
+      opt.textContent = '(សូមបើកបញ្ជីសិស្ស ឬចុច 🔄 ទាញបញ្ជី)';
+      selEl.appendChild(opt);
+    }
+
+    if (selectedValue) {
+      const normSel = normalizeName(selectedValue);
+      const matchOpt = Array.from(selEl.options).find(
+        (o) => o.value === selectedValue || normalizeName(o.value) === normSel
+      );
+      if (matchOpt) selEl.value = matchOpt.value;
+    }
+  }
+
+  function refreshAllStudentDropdowns(preferredValue = null) {
+    const ctx = getPageContext();
+    const preSel = document.getElementById('plp-ai-pre-student-select');
+    const resSel = document.getElementById('plp-ai-student-select');
+    const hint = document.getElementById('plp-ai-roster-hint');
+
+    const prevPre = preferredValue || preSel?.value || '__AUTO__';
+    populateStudentDropdown(preSel, ctx, { includeAuto: true, selectedValue: prevPre });
+
+    if (hint) {
+      if (ctx.rosterNames.length > 0) {
+        hint.textContent = `មានសិស្ស ${ctx.rosterNames.length} នាក់ក្នុងបញ្ជី — អាចជ្រើសឈ្មោះសិស្សដោយផ្ទាល់ ឬទុកស្វ័យប្រវត្តិ។`;
+      } else {
+        hint.textContent = `មិនទាន់មានបញ្ជីសិស្សទេ — សូមបើកទំព័រ «បញ្ចូលចម្លើយ» ឬចុច «🔄 ទាញបញ្ជី»។`;
       }
     }
 
+    if (lastScanResult && resSel) {
+      const targetVal =
+        preferredValue ||
+        (prevPre && prevPre !== '__AUTO__' ? prevPre : null) ||
+        lastScanResult.matched_student ||
+        (ctx.isAnswerPage ? '__CURRENT__' : null);
+      populateStudentDropdown(resSel, ctx, {
+        includeAuto: false,
+        selectedValue: targetVal,
+        extraName: lastScanResult.handwritten_name,
+      });
+    }
+    return ctx;
+  }
+
+  function renderResultCard(result, ctx) {
+    const card = document.getElementById('plp-ai-result-card');
+    const sel = document.getElementById('plp-ai-student-select');
+    const preSel = document.getElementById('plp-ai-pre-student-select');
+    const meta = document.getElementById('plp-ai-student-meta');
+    const warn = document.getElementById('plp-ai-mismatch-warn');
+    const summary = document.getElementById('plp-ai-ans-summary');
+    const grid = document.getElementById('plp-ai-ans-grid');
+
+    const userPreChoice = preSel && preSel.value && preSel.value !== '__AUTO__' ? preSel.value : null;
+    const desiredStudent = userPreChoice || result.matched_student || (ctx.isAnswerPage ? '__CURRENT__' : null);
+
+    populateStudentDropdown(sel, ctx, {
+      includeAuto: false,
+      selectedValue: desiredStudent,
+      extraName: result.handwritten_name,
+    });
+
     const parts = [];
     if (result.handwritten_name) parts.push(`សរសេរលើក្រដាស៖ ${result.handwritten_name}`);
+    if (result.subject) parts.push(`មុខវិជ្ជា៖ ${result.subject}`);
     if (result.exam_date) parts.push(`ថ្ងៃប្រឡង៖ ${result.exam_date}`);
     meta.textContent = parts.join(' • ');
 
+    // Auto-select detected subject if user left subject on Auto, and auto-link if we're on a /paper-answers/ page
+    const subSel = document.getElementById('plp-ai-subject-select');
+    if (result.detected_subject_id) {
+      const routes = loadSubjectRoutes();
+      const curBase = getExamBasePath();
+      if (curBase.includes('/paper-answers/') && !Object.values(routes).includes(curBase) && !routes[result.detected_subject_id]) {
+        saveSubjectRoute(result.detected_subject_id, curBase);
+      }
+      if (subSel && subSel.value === '__AUTO__') {
+        populateSubjectDropdown(result.detected_subject_id);
+      }
+    }
+
+    const chosenName = sel.value;
+    const chosenSubId = subSel && subSel.value !== '__AUTO__' ? subSel.value : result.detected_subject_id;
+    const currentPageSubId = getCurrentPageSubjectId();
+    const warnings = [];
     if (
       ctx.isAnswerPage &&
       ctx.currentStudent &&
-      result.matched_student &&
-      normalizeName(ctx.currentStudent) !== normalizeName(result.matched_student)
+      chosenName &&
+      chosenName !== '__CURRENT__' &&
+      normalizeName(ctx.currentStudent) !== normalizeName(chosenName)
     ) {
+      warnings.push(`ទំព័របច្ចុប្បន្នគឺ «${ctx.currentStudent}» ប៉ុន្តែបានជ្រើស «${chosenName}» (នឹងប្តូរដោយស្វ័យប្រវត្តិ)`);
+    }
+    if (chosenSubId && currentPageSubId && chosenSubId !== currentPageSubId) {
+      const routes = loadSubjectRoutes();
+      if (routes[chosenSubId]) {
+        warnings.push(`មុខវិជ្ជា «${getSubjectLabel(chosenSubId)}» ខុសពីទំព័របច្ចុប្បន្ន — ចុចបំពេញនឹងប្តូរទៅទំព័រមុខវិជ្ជានេះដោយស្វ័យប្រវត្តិ!`);
+      } else {
+        warnings.push(`មុខវិជ្ជា «${getSubjectLabel(chosenSubId)}» មិនទាន់ភ្ជាប់តំណទេ — សូមបើកទំព័រមុខវិជ្ជានេះ ហើយចុច «📍 ភ្ជាប់ទំព័រនេះ» ម្តង។`);
+      }
+    }
+    if (warnings.length) {
       warn.className = 'plp-ai-status warn';
-      warn.textContent = `⚠️ ទំព័របច្ចុប្បន្នគឺ «${ctx.currentStudent}» ប៉ុន្តែក្រដាសនេះជារបស់ «${result.matched_student}»។ កម្មវិធីនឹងព្យាយាមប្តូរទៅ «${result.matched_student}» ដោយស្វ័យប្រវត្តិ។`;
+      warn.textContent = '⚠️ ' + warnings.join(' • ');
     } else {
       warn.className = 'plp-ai-status';
       warn.textContent = '';
     }
 
-    // Determine max question number to show
     const detectedNums = Object.keys(result.answers)
       .map((k) => parseInt(k, 10))
       .filter((n) => !isNaN(n));
@@ -1559,6 +1937,33 @@ Return STRICT JSON matching this exact schema:
     card.style.display = 'block';
   }
 
+  function populateSubjectDropdown(preferredSubId = null) {
+    const subSel = document.getElementById('plp-ai-subject-select');
+    if (!subSel) return;
+    const prevVal = preferredSubId || subSel.value || getCurrentPageSubjectId() || '__AUTO__';
+    const routes = loadSubjectRoutes();
+    const curBase = getExamBasePath();
+
+    subSel.innerHTML = '';
+    const autoOpt = document.createElement('option');
+    autoOpt.value = '__AUTO__';
+    autoOpt.textContent = '✨ ស្វ័យប្រវត្តិ (ទំព័របច្ចុប្បន្ន / Auto)';
+    subSel.appendChild(autoOpt);
+
+    for (const s of SUBJECT_CATALOG) {
+      const opt = document.createElement('option');
+      opt.value = s.id;
+      const linkedPath = routes[s.id];
+      const tag = linkedPath ? (linkedPath === curBase ? ' • 📍 ទំព័រនេះ' : ' • ✅ ភ្ជាប់ហើយ') : '';
+      opt.textContent = s.label + tag;
+      subSel.appendChild(opt);
+    }
+
+    if (prevVal && Array.from(subSel.options).some((o) => o.value === prevVal)) {
+      subSel.value = prevVal;
+    }
+  }
+
   async function toggleSettings(forceShow) {
     showSettings = typeof forceShow === 'boolean' ? forceShow : !showSettings;
     document.getElementById('plp-ai-settings-view').style.display = showSettings ? 'block' : 'none';
@@ -1575,7 +1980,16 @@ Return STRICT JSON matching this exact schema:
     const backdrop = document.getElementById('plp-ai-backdrop');
     backdrop.classList.add('open');
 
-    const ctx = getPageContext();
+    discoverSubjectLinksFromDom();
+    populateSubjectDropdown();
+
+    let ctx = refreshAllStudentDropdowns();
+    // If on Answer Page and roster only has <= 1 name, auto-fetch full dropdown list from the site
+    if (ctx.isAnswerPage && ctx.rosterNames.length <= 1) {
+      await loadRosterFromPageDropdown();
+      ctx = refreshAllStudentDropdowns();
+    }
+
     const ctxBar = document.getElementById('plp-ai-context-bar');
     if (ctx.isAnswerPage) {
       ctxBar.textContent = `📍 ទំព័របញ្ចូលចម្លើយ • សិស្ស៖ ${ctx.currentStudent || '—'} • ${ctx.questionRows.length} សំណួរ`;
@@ -1583,6 +1997,10 @@ Return STRICT JSON matching this exact schema:
       ctxBar.textContent = `📍 បញ្ជីសិស្ស • រកឃើញសិស្ស ${ctx.rosterNames.length} នាក់`;
     } else {
       ctxBar.textContent = `📍 plp.moeys.gov.kh`;
+    }
+
+    if (lastScanResult) {
+      renderResultCard(lastScanResult, ctx);
     }
 
     const apiKey = (await storageGet(STORAGE_KEYS.API_KEY, '')).trim();
@@ -1674,6 +2092,49 @@ Return STRICT JSON matching this exact schema:
     camInput.addEventListener('change', (e) => handleFilesAdded(e.target.files));
     galInput.addEventListener('change', (e) => handleFilesAdded(e.target.files));
 
+    const handleRefreshRoster = async () => {
+      setStatus('info', 'កំពុងទាញបញ្ជីសិស្សពីគេហទំព័រ...');
+      await loadRosterFromPageDropdown();
+      const freshCtx = refreshAllStudentDropdowns();
+      if (freshCtx.rosterNames.length > 0) {
+        setStatus('', '');
+        showToast(`✅ រកឃើញសិស្ស ${freshCtx.rosterNames.length} នាក់ក្នុងបញ្ជី!`);
+      } else {
+        setStatus('warn', '⚠️ សូមបើកទំព័រ «បញ្ចូលចម្លើយ» របស់មុខវិជ្ជាណាមួយជាមុន រួចចុច «🔄 ទាញបញ្ជី» ម្តងទៀត។');
+      }
+    };
+
+    document.getElementById('plp-ai-refresh-roster-btn').addEventListener('click', handleRefreshRoster);
+    document.getElementById('plp-ai-refresh-roster-btn-2').addEventListener('click', handleRefreshRoster);
+
+    document.getElementById('plp-ai-link-subject-btn').addEventListener('click', () => {
+      const subSel = document.getElementById('plp-ai-subject-select');
+      const sid = subSel ? subSel.value : '__AUTO__';
+      const curBase = getExamBasePath();
+      if (!curBase.includes('/paper-answers/')) {
+        setStatus('warn', '⚠️ សូមចូលទៅទំព័រ «បញ្ចូលចម្លើយ» នៃមុខវិជ្ជានេះជាមុន ទើបអាចភ្ជាប់បាន។');
+        return;
+      }
+      if (!sid || sid === '__AUTO__') {
+        setStatus('warn', '⚠️ សូមជ្រើសមុខវិជ្ជាជាក់លាក់ (ឧ. ភាសាខ្មែរ, គណិតវិទ្យា, ប្រវត្តិវិទ្យា) ជាមុន រួចចុច «📍 ភ្ជាប់ទំព័រនេះ»។');
+        return;
+      }
+      saveSubjectRoute(sid, curBase);
+      populateSubjectDropdown(sid);
+      setStatus('', '');
+      showToast(`✅ បានភ្ជាប់ «${getSubjectLabel(sid)}» ទៅ ${curBase} រួចរាល់!`);
+    });
+
+    document.getElementById('plp-ai-pre-student-select').addEventListener('change', (e) => {
+      const val = e.target.value;
+      const resSel = document.getElementById('plp-ai-student-select');
+      if (lastScanResult && resSel && val && val !== '__AUTO__') {
+        if (Array.from(resSel.options).some((o) => o.value === val)) {
+          resSel.value = val;
+        }
+      }
+    });
+
     document.getElementById('plp-ai-clear-photos-btn').addEventListener('click', () => {
       selectedPhotos = [];
       lastScanResult = null;
@@ -1690,16 +2151,24 @@ Return STRICT JSON matching this exact schema:
       setStatus('info', 'កំពុងអានក្រដាសប្រឡងដោយ AI...');
 
       const ctx = getPageContext();
+      const subSel = document.getElementById('plp-ai-subject-select');
+      const selectedSubLabel =
+        subSel && subSel.value && subSel.value !== '__AUTO__' ? getSubjectLabel(subSel.value) : '';
+
       try {
-        const result = await callGeminiScan(selectedPhotos, ctx.rosterNames, ctx.totalQuestions, (msg) =>
-          setStatus('info', msg)
+        const result = await callGeminiScan(
+          selectedPhotos,
+          ctx.rosterNames,
+          ctx.totalQuestions,
+          (msg) => setStatus('info', msg),
+          selectedSubLabel
         );
         lastScanResult = result;
         setStatus('', '');
         renderResultCard(result, ctx);
       } catch (err) {
         if (err.message === 'NO_API_KEY') {
-          setStatus('error', 'សូមដាក់ Gemini API Key ក្នុង ⚙️ Settings ជាមុន។');
+          setStatus('error', 'សូមដាក់ API Key ក្នុង ⚙️ Settings ជាមុន។');
           await toggleSettings(true);
         } else {
           setStatus('error', '❌ មានបញ្ហា៖ ' + err.message);
@@ -1716,25 +2185,51 @@ Return STRICT JSON matching this exact schema:
         lastScanResult.matched_student = sel.value;
       }
 
+      const fillDate = (await storageGet(STORAGE_KEYS.FILL_DATE, 'true')) !== 'false';
+
+      // Check if user selected (or AI detected) a linked subject on a DIFFERENT /paper-answers/ route
+      const subSel = document.getElementById('plp-ai-subject-select');
+      const targetSubId =
+        subSel && subSel.value && subSel.value !== '__AUTO__'
+          ? subSel.value
+          : lastScanResult.detected_subject_id;
+      if (targetSubId) {
+        const routes = loadSubjectRoutes();
+        const targetPath = routes[targetSubId];
+        const curBase = getExamBasePath();
+        if (targetPath && targetPath !== curBase) {
+          savePendingFill({
+            scanResult: lastScanResult,
+            fillDate,
+            subjectId: targetSubId,
+            targetPath,
+          });
+          showToast(`🔄 កំពុងប្តូរទៅមុខវិជ្ជា «${getSubjectLabel(targetSubId)}» ដើម្បីបំពេញ...`);
+          location.href = location.origin + targetPath;
+          return;
+        }
+      }
+
       const applyBtn = document.getElementById('plp-ai-apply-btn');
       applyBtn.disabled = true;
       setStatus('info', 'កំពុងបំពេញចម្លើយចូលគេហទំព័រ...');
 
-      const fillDate = (await storageGet(STORAGE_KEYS.FILL_DATE, 'true')) !== 'false';
       try {
         const res = await fillAnswersOnPage(lastScanResult, fillDate);
         if (!res.ok) {
           setStatus('error', '⚠️ ' + res.message);
         } else {
-          // Reset photos for next student cleanly
           selectedPhotos = [];
+          lastScanResult = null;
           renderThumbs();
+          const preSel = document.getElementById('plp-ai-pre-student-select');
+          if (preSel) preSel.value = '__AUTO__';
           document.getElementById('plp-ai-result-card').style.display = 'none';
           setStatus('', '');
           closeModal();
           showToast(
             `✅ បានបំពេញ ${res.filledCount}/${res.totalRows} ចម្លើយ` +
-              (res.student ? ` (${res.student})` : '') +
+              (res.student && res.student !== '__CURRENT__' ? ` (${res.student})` : '') +
               ` រួចរាល់! សូមពិនិត្យ រួចចុច «បញ្ជូន»`
           );
         }
@@ -1746,6 +2241,39 @@ Return STRICT JSON matching this exact schema:
     });
   }
 
+  // Resume cross-subject Auto-Fill automatically after routing to another subject's /paper-answers/ page
+  async function checkPendingCrossPageFill() {
+    const pending = consumePendingFill();
+    if (!pending || !pending.scanResult) return;
+    if (pending.targetPath && getExamBasePath() !== pending.targetPath) return;
+
+    createUI();
+    showToast(`⏳ កំពុងផ្ទុកមុខវិជ្ជា «${getSubjectLabel(pending.subjectId)}» ដើម្បីបំពេញ...`);
+    // Wait up to 8 seconds for student list or answer rows to render on the target page
+    for (let i = 0; i < 20; i++) {
+      await sleep(400);
+      const ctx = getPageContext();
+      if (ctx.isAnswerPage || ctx.studentRows.length > 0) {
+        const res = await fillAnswersOnPage(pending.scanResult, pending.fillDate !== false);
+        if (res.ok) {
+          showToast(
+            `✅ បានបំពេញ ${res.filledCount}/${res.totalRows} ចម្លើយ` +
+              (res.student && res.student !== '__CURRENT__' ? ` (${res.student})` : '') +
+              ` រួចរាល់! សូមពិនិត្យ រួចចុច «បញ្ជូន»`
+          );
+        } else {
+          lastScanResult = pending.scanResult;
+          await openModal();
+          setStatus('error', '⚠️ ' + res.message);
+        }
+        return;
+      }
+    }
+    lastScanResult = pending.scanResult;
+    await openModal();
+    setStatus('warn', '⚠️ ទំព័រមុខវិជ្ជាផ្ទុកយឺត — សូមជ្រើសឈ្មោះសិស្ស រួចចុច «✅ ៣. បំពេញចូលគេហទំព័រ»។');
+  }
+
   // One-tap on-device key setup via #plp_key=... (never stored in public repo; scrubbed from URL immediately)
   async function checkHashKeyImport() {
     try {
@@ -1755,7 +2283,6 @@ Return STRICT JSON matching this exact schema:
       const importedKey = decodeURIComponent(match[1]).trim();
       if (!importedKey) return;
       await storageSet(STORAGE_KEYS.API_KEY, importedKey);
-      // Immediately strip key from address bar so it isn't left in browser history/screenshots
       const cleanUrl = location.pathname + location.search;
       history.replaceState(null, '', cleanUrl);
       createUI();
@@ -1767,7 +2294,7 @@ Return STRICT JSON matching this exact schema:
   function ensureMounted() {
     if (!document.body) return;
     createUI();
-    // Passively cache roster whenever we're on the student list screen
+    discoverSubjectLinksFromDom();
     const ctx = getPageContext();
     if (!ctx.isAnswerPage && ctx.rosterNames.length > 0) {
       saveRosterCache(ctx.rosterNames);
@@ -1776,5 +2303,6 @@ Return STRICT JSON matching this exact schema:
 
   checkHashKeyImport();
   ensureMounted();
+  checkPendingCrossPageFill();
   setInterval(ensureMounted, 2500);
 })();
