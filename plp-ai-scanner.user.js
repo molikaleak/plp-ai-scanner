@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PLP AI Exam Scanner (ស្កេនក្រដាសប្រឡង AI)
 // @namespace    https://plp.moeys.gov.kh/
-// @version      1.0.2
+// @version      1.0.3
 // @description  Multi-page AI exam paper scanner and auto-filler for plp.moeys.gov.kh (iOS Safari Userscripts & Android Firefox Tampermonkey)
 // @match        https://plp.moeys.gov.kh/*
 // @downloadURL  https://raw.githubusercontent.com/molikaleak/plp-ai-scanner/main/plp-ai-scanner.user.js
@@ -26,10 +26,11 @@
     API_KEY: 'plp_ai_gemini_api_key',
     MODEL: 'plp_ai_gemini_model',
     FILL_DATE: 'plp_ai_fill_date',
+    MIGRATED_V103: 'plp_ai_migrated_v103',
   };
 
-  const DEFAULT_MODEL = 'gemini-4-hydrogen';
-  const FALLBACK_MODELS = ['gemini-4-hydrogen', 'gemini-helium', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+  const DEFAULT_MODEL = 'gemini-helium';
+  const FALLBACK_MODELS = ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
   const CHOICES = ['ក', 'ខ', 'គ', 'ឃ'];
   const LATIN_TO_KHMER = { A: 'ក', B: 'ខ', C: 'គ', D: 'ឃ', a: 'ក', b: 'ខ', c: 'គ', d: 'ឃ' };
   const KHMER_DIGITS = { '០': '0', '១': '1', '២': '2', '៣': '3', '៤': '4', '៥': '5', '៦': '6', '៧': '7', '៨': '8', '៩': '9' };
@@ -154,7 +155,7 @@
 
   // ---------------- Image Compression (fast on 4G, safe on iOS Safari memory) ----------------
 
-  function compressImageToBase64(file, maxDim = 1600, quality = 0.82) {
+  function compressImageToBase64(file, maxDim = 2048, quality = 0.88) {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onerror = () => reject(new Error('Could not read photo'));
@@ -688,23 +689,29 @@
         ? `STUDENT ROSTER FROM WEBSITE (pick the EXACT matching Khmer string from this list if it matches the handwritten name on Page 1):\n${JSON.stringify(rosterNames, null, 2)}`
         : 'STUDENT ROSTER: (not available on this screen — transcribe the handwritten Khmer name accurately).';
 
-    return `You are reading photos of a Cambodian Ministry of Education (MoEYS PLP) multiple-choice exam paper.
-The exam has up to ${totalQuestions} numbered questions across 1 or more uploaded photos.
-Each question has 4 bubble choices labeled with Khmer letters: ក, ខ, គ, ឃ (corresponding to A, B, C, D).
+    return `You are an ultra-accurate optical mark reader (OMR) for Cambodian Ministry of Education (MoEYS PLP) multiple-choice exam papers written in Khmer.
+The exam has up to ${totalQuestions} numbered questions across 1 or more uploaded photos (often printed in 2 columns per page).
+Each question has 4 printed circular bubbles labeled with Khmer letters: ក, ខ, គ, ឃ (corresponding to A, B, C, D).
 
 ${rosterSection}
 
-INSTRUCTIONS:
-1. From the header of Page 1 (if present in the photos):
+CRITICAL LAYOUT & ACCURACY RULES:
+1. Header on Page 1 (if present in the photos):
    - Read the handwritten student name next to "នាមត្រកូល និងនាមខ្លួន".
-   - If STUDENT ROSTER is provided, match it to the EXACT string in the roster (Khmer handwriting can make letters like វ/ផ, រ/វ, ទ/ត, ី/ិ look similar — always choose the closest real name from the roster).
+   - If STUDENT ROSTER is provided, match it to the EXACT string in the roster (Khmer handwriting can make letters like វ/ផ, រ/វ, ទ/ត, ី/ិ look similar — always choose the closest real student from the roster).
    - Read the exam date next to "សម័យប្រឡង" and format as "DD/MM/YYYY" (e.g. "28/12/2026"). If not visible, return null.
-2. For EVERY numbered question clearly visible across ALL uploaded pages:
-   - Identify which bubble (ក, ខ, គ, or ឃ) is darkened/filled in with pen or pencil.
-   - CRITICAL: Ignore faint ink bleed-through spots from the back side of the paper (ghost dots floating in blank space with no printed choice circle around them). Only count an actual printed choice circle (ក, ខ, គ, or ឃ) that is filled in!
-   - Ignore partially cut-off adjacent pages unless both the question number and its choices are clearly readable.
-   - If a question has NO filled bubble, set its value to null.
-   - If a question has 2 bubbles filled, crossed-out marks, or is blurry/ambiguous, pick the best guess (or null) AND add its question number (as integer) to "uncertain_questions".
+2. Recognize the 3 exact MoEYS bubble layouts so you NEVER swap ខ and គ:
+   - Horizontal row (1x4):  (ក) ...   (ខ) ...   (គ) ...   (ឃ) ...   from left to right.
+   - 2x2 grid:  Top-left = (ក),  Top-right = (ខ),  Bottom-left = (គ),  Bottom-right = (ឃ).
+     DOUBLE-CHECK 2x2 grids carefully: bottom-left is ALWAYS គ (NOT ខ), and top-right is ALWAYS ខ (NOT គ)!
+   - Vertical list (4x1):  (ក) on top, then (ខ), then (គ), then (ឃ) at the bottom.
+3. For EVERY numbered question visible across ALL uploaded pages (scan both left column and right column in strict numerical order 1..${totalQuestions}):
+   - Identify which printed bubble (ក, ខ, គ, or ឃ) is darkened/filled in with blue/black pen or pencil.
+   - CRITICAL: Ignore faint ink bleed-through marks from the opposite side of the paper (ghost blue/gray spots floating in blank margins with no printed choice circle and text next to them). ONLY count an actual printed choice bubble belonging to that question!
+   - Ignore partially cut-off adjacent pages on the edge of the photo unless both the question number and all 4 choices are clearly readable.
+   - If a question genuinely has NO filled bubble, set its value to null.
+   - If a question has 2 bubbles filled, crossed-out marks, or is blurry/ambiguous, give your best reading (or null) AND add its integer question number to "uncertain_questions".
+4. Before writing the final JSON, mentally verify every single question number from 1 to ${totalQuestions} once more against the image to ensure zero off-by-one shifts and zero ខ/គ swaps.
 
 Return STRICT JSON matching this exact schema:
 {
@@ -726,7 +733,17 @@ Return STRICT JSON matching this exact schema:
       throw new Error('NO_API_KEY');
     }
 
-    const preferredModel = (await storageGet(STORAGE_KEYS.MODEL, DEFAULT_MODEL)).trim() || DEFAULT_MODEL;
+    // One-time upgrade from older default gemini-4-hydrogen -> gemini-helium
+    const migrated = await storageGet(STORAGE_KEYS.MIGRATED_V103, '');
+    let preferredModel = (await storageGet(STORAGE_KEYS.MODEL, DEFAULT_MODEL)).trim() || DEFAULT_MODEL;
+    if (!migrated) {
+      if (preferredModel === 'gemini-4-hydrogen' || preferredModel === 'gemini-3.8-flash') {
+        preferredModel = DEFAULT_MODEL;
+        await storageSet(STORAGE_KEYS.MODEL, DEFAULT_MODEL);
+      }
+      await storageSet(STORAGE_KEYS.MIGRATED_V103, 'true');
+    }
+
     const modelsToTry = Array.from(new Set([preferredModel, ...FALLBACK_MODELS]));
 
     const parts = [{ text: buildPrompt(rosterNames, totalQuestions) }];
@@ -745,7 +762,7 @@ Return STRICT JSON matching this exact schema:
       generationConfig: {
         responseMimeType: 'application/json',
         thinkingConfig: {
-          thinkingLevel: 'low',
+          thinkingLevel: 'medium',
         },
       },
     };
@@ -1100,8 +1117,9 @@ Return STRICT JSON matching this exact schema:
                 <input id="plp-ai-apikey-input" class="plp-ai-input" type="password" placeholder="Paste your Gemini API key here..." autocomplete="off" />
                 <label class="plp-ai-label">🤖 Gemini Model</label>
                 <select id="plp-ai-model-select" class="plp-ai-select">
-                  <option value="gemini-4-hydrogen">gemini-4-hydrogen (Recommended - Gemini 4)</option>
-                  <option value="gemini-helium">gemini-helium (Fast Gemini 4)</option>
+                  <option value="gemini-helium">gemini-helium (Recommended - Fastest + Highest Accuracy)</option>
+                  <option value="gemini-4-hydrogen">gemini-4-hydrogen (Gemini 4 High Accuracy)</option>
+                  <option value="gemini-4-neon">gemini-4-neon (Frontier - Paid Tier Only)</option>
                   <option value="gemini-3.8-flash">gemini-3.8-flash (Fallback)</option>
                   <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fast / Lite)</option>
                 </select>
