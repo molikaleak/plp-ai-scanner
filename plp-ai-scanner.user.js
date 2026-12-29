@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PLP AI Exam Scanner (ស្កេនក្រដាសប្រឡង AI)
 // @namespace    https://plp.moeys.gov.kh/
-// @version      1.1.0
+// @version      1.1.1
 // @description  Multi-page AI exam paper scanner and auto-filler for plp.moeys.gov.kh (OpenAI ChatGPT, Gemini, Claude — iOS Safari & Android Firefox)
 // @match        https://plp.moeys.gov.kh/*
 // @downloadURL  https://raw.githubusercontent.com/molikaleak/plp-ai-scanner/main/plp-ai-scanner.user.js
@@ -958,31 +958,131 @@ Return STRICT JSON matching this exact schema:
     throw lastError || new Error('Scan failed');
   }
 
-  // ---------------- Debug DOM Snapshot (No secrets/cookies) ----------------
+  // ---------------- Read-Only Passive API & DOM Inspector (No secrets/cookies) ----------------
+
+  const recentApiLogs = [];
+
+  function redactSensitiveJson(str) {
+    return String(str || '')
+      .replace(/("(?:token|access_token|refresh_token|authorization|password|secret|cookie|jwt|api_?key)"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED]"')
+      .slice(0, 1200);
+  }
+
+  function installPassiveApiObserver() {
+    if (window.__PLP_API_OBSERVER_INSTALLED__) return;
+    window.__PLP_API_OBSERVER_INSTALLED__ = true;
+
+    window.addEventListener('__plp_api_log', (e) => {
+      if (!e || !e.detail) return;
+      recentApiLogs.push({
+        t: new Date().toISOString().slice(11, 19),
+        method: e.detail.method || 'GET',
+        path: e.detail.path || '',
+        status: e.detail.status || 0,
+        req: redactSensitiveJson(e.detail.req || ''),
+        res: redactSensitiveJson(e.detail.res || ''),
+      });
+      if (recentApiLogs.length > 15) recentApiLogs.shift();
+    });
+
+    try {
+      const s = document.createElement('script');
+      s.textContent = `
+        (function() {
+          if (window.__PLP_MAIN_API_OBSERVER__) return;
+          window.__PLP_MAIN_API_OBSERVER__ = true;
+          function emit(detail) {
+            try { window.dispatchEvent(new CustomEvent('__plp_api_log', { detail })); } catch (_) {}
+          }
+          function toPath(u) {
+            try {
+              var parsed = new URL(String(u), location.href);
+              if (parsed.origin !== location.origin && !parsed.hostname.includes('moeys.gov.kh') && !parsed.hostname.includes('plpedtech')) return null;
+              return parsed.pathname + parsed.search;
+            } catch (_) { return null; }
+          }
+          var origFetch = window.fetch;
+          if (typeof origFetch === 'function') {
+            window.fetch = function(input, init) {
+              var urlStr = typeof input === 'string' ? input : (input && input.url) || '';
+              var path = toPath(urlStr);
+              var method = (init && init.method) || (input && input.method) || 'GET';
+              var reqBody = (init && typeof init.body === 'string') ? init.body.slice(0, 1200) : '';
+              var p = origFetch.apply(this, arguments);
+              if (path) {
+                p.then(function(res) {
+                  try {
+                    res.clone().text().then(function(txt) {
+                      emit({ method: method, path: path, status: res.status, req: reqBody, res: txt.slice(0, 1200) });
+                    }).catch(function() {});
+                  } catch (_) {}
+                }).catch(function() {});
+              }
+              return p;
+            };
+          }
+          var origOpen = XMLHttpRequest.prototype.open;
+          var origSend = XMLHttpRequest.prototype.send;
+          XMLHttpRequest.prototype.open = function(method, url) {
+            this.__plpMethod = method;
+            this.__plpPath = toPath(url);
+            return origOpen.apply(this, arguments);
+          };
+          XMLHttpRequest.prototype.send = function(body) {
+            var self = this;
+            if (self.__plpPath) {
+              var reqStr = typeof body === 'string' ? body.slice(0, 1200) : '';
+              self.addEventListener('loadend', function() {
+                try {
+                  var txt = typeof self.responseText === 'string' ? self.responseText.slice(0, 1200) : '';
+                  emit({ method: self.__plpMethod || 'GET', path: self.__plpPath, status: self.status, req: reqStr, res: txt });
+                } catch (_) {}
+              });
+            }
+            return origSend.apply(this, arguments);
+          };
+        })();
+      `;
+      (document.head || document.documentElement).appendChild(s);
+      s.remove();
+    } catch (_) {}
+  }
+
+  installPassiveApiObserver();
 
   function buildDomDebugSnapshot() {
     const ctx = getPageContext();
     const dateInput = findDateInput();
+    const perfApis = [];
+    try {
+      const entries = performance.getEntriesByType('resource') || [];
+      for (const e of entries) {
+        if ((e.initiatorType === 'fetch' || e.initiatorType === 'xmlhttprequest') && e.name) {
+          try {
+            const u = new URL(e.name);
+            perfApis.push(u.pathname + u.search);
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+
+    const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .modal, [aria-modal="true"]'))
+      .filter(isVisible)
+      .map((d) => (d.innerText || '').trim().slice(0, 500));
+
     return JSON.stringify(
       {
-        url: location.pathname,
+        version: '1.1.1',
+        url: location.pathname + location.search,
         isAnswerPage: ctx.isAnswerPage,
         questionRowsDetected: ctx.questionRows.length,
-        sampleRow1: ctx.questionRows[0]
-          ? {
-              qNum: ctx.questionRows[0].qNum,
-              tag: ctx.questionRows[0].container.tagName,
-              classes: ctx.questionRows[0].container.className,
-              btnTag: ctx.questionRows[0].buttons['ក']?.tagName,
-            }
-          : null,
         studentRowsDetected: ctx.studentRows.length,
         currentStudent: ctx.currentStudent,
-        rosterCount: ctx.rosterNames.length,
-        rosterSample: ctx.rosterNames.slice(0, 5),
         dateInputFound: Boolean(dateInput),
-        dateInputType: dateInput?.type || null,
         dateInputValue: dateInput?.value || null,
+        visibleDialogs: dialogs,
+        perfApiPaths: Array.from(new Set(perfApis)).slice(-20),
+        recentApiLogs: recentApiLogs.slice(-15),
       },
       null,
       2
