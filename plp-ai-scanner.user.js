@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         PLP AI Exam Scanner (ស្កេនក្រដាសប្រឡង AI)
 // @namespace    https://plp.moeys.gov.kh/
-// @version      1.0.3
-// @description  Multi-page AI exam paper scanner and auto-filler for plp.moeys.gov.kh (iOS Safari Userscripts & Android Firefox Tampermonkey)
+// @version      1.1.0
+// @description  Multi-page AI exam paper scanner and auto-filler for plp.moeys.gov.kh (OpenAI ChatGPT, Gemini, Claude — iOS Safari & Android Firefox)
 // @match        https://plp.moeys.gov.kh/*
 // @downloadURL  https://raw.githubusercontent.com/molikaleak/plp-ai-scanner/main/plp-ai-scanner.user.js
 // @updateURL    https://raw.githubusercontent.com/molikaleak/plp-ai-scanner/main/plp-ai-scanner.user.js
@@ -12,7 +12,9 @@
 // @grant        GM.getValue
 // @grant        GM_setValue
 // @grant        GM.setValue
+// @connect      api.openai.com
 // @connect      generativelanguage.googleapis.com
+// @connect      api.anthropic.com
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -26,11 +28,29 @@
     API_KEY: 'plp_ai_gemini_api_key',
     MODEL: 'plp_ai_gemini_model',
     FILL_DATE: 'plp_ai_fill_date',
-    MIGRATED_V103: 'plp_ai_migrated_v103',
   };
 
-  const DEFAULT_MODEL = 'gemini-helium';
-  const FALLBACK_MODELS = ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+  const PROVIDER_MODELS = {
+    openai: ['gpt-6.1-terra', 'gpt-6-luna', 'gpt-5.4-mini', 'gpt-4.1-mini'],
+    gemini: ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'],
+    anthropic: ['claude-haiku-4-5', 'claude-sonnet-4-6'],
+  };
+
+  const DEFAULT_MODEL = 'gpt-6.1-terra';
+
+  function detectProviderFromKey(apiKey) {
+    const k = String(apiKey || '').trim();
+    if (k.startsWith('sk-ant-')) return 'anthropic';
+    if (k.startsWith('sk-')) return 'openai';
+    return 'gemini';
+  }
+
+  function detectProviderFromModel(model) {
+    const m = String(model || '').trim().toLowerCase();
+    if (m.startsWith('gpt-') || m.startsWith('o1') || m.startsWith('o3') || m.startsWith('o4')) return 'openai';
+    if (m.startsWith('claude-')) return 'anthropic';
+    return 'gemini';
+  }
   const CHOICES = ['ក', 'ខ', 'គ', 'ឃ'];
   const LATIN_TO_KHMER = { A: 'ក', B: 'ខ', C: 'គ', D: 'ឃ', a: 'ក', b: 'ខ', c: 'គ', d: 'ឃ' };
   const KHMER_DIGITS = { '០': '0', '១': '1', '២': '2', '៣': '3', '៤': '4', '៥': '5', '៦': '6', '៧': '7', '៨': '8', '៩': '9' };
@@ -727,26 +747,134 @@ Return STRICT JSON matching this exact schema:
 }`;
   }
 
-  async function callGeminiScan(images, rosterNames, totalQuestions, onStatus) {
-    const apiKey = (await storageGet(STORAGE_KEYS.API_KEY, '')).trim();
-    if (!apiKey) {
-      throw new Error('NO_API_KEY');
-    }
+  function parseScanJson(rawText, model, rosterNames) {
+    const cleaned = String(rawText || '')
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/```\s*$/i, '')
+      .trim();
+    const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+    const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : cleaned);
 
-    // One-time upgrade from older default gemini-4-hydrogen -> gemini-helium
-    const migrated = await storageGet(STORAGE_KEYS.MIGRATED_V103, '');
-    let preferredModel = (await storageGet(STORAGE_KEYS.MODEL, DEFAULT_MODEL)).trim() || DEFAULT_MODEL;
-    if (!migrated) {
-      if (preferredModel === 'gemini-4-hydrogen' || preferredModel === 'gemini-3.8-flash') {
-        preferredModel = DEFAULT_MODEL;
-        await storageSet(STORAGE_KEYS.MODEL, DEFAULT_MODEL);
+    const normAnswers = {};
+    if (parsed.answers && typeof parsed.answers === 'object') {
+      for (const [k, v] of Object.entries(parsed.answers)) {
+        const qKey = normalizeDigits(String(k)).replace(/[^\d]/g, '');
+        if (qKey) normAnswers[qKey] = normalizeChoice(v);
       }
-      await storageSet(STORAGE_KEYS.MIGRATED_V103, 'true');
     }
 
-    const modelsToTry = Array.from(new Set([preferredModel, ...FALLBACK_MODELS]));
+    let matched = parsed.matched_student ? normalizeName(parsed.matched_student) : null;
+    if (rosterNames.length > 0) {
+      const exactOrFuzzy =
+        findBestStudentInList(matched, rosterNames) ||
+        findBestStudentInList(parsed.handwritten_name, rosterNames);
+      if (exactOrFuzzy) matched = exactOrFuzzy;
+    }
 
-    const parts = [{ text: buildPrompt(rosterNames, totalQuestions) }];
+    return {
+      modelUsed: model,
+      handwritten_name: parsed.handwritten_name || null,
+      matched_student: matched,
+      match_confidence: parsed.match_confidence || 'medium',
+      exam_date: parsed.exam_date || null,
+      answers: normAnswers,
+      uncertain_questions: Array.isArray(parsed.uncertain_questions)
+        ? parsed.uncertain_questions.map((n) => parseInt(normalizeDigits(n), 10)).filter((n) => !isNaN(n))
+        : [],
+    };
+  }
+
+  async function requestOpenAiModel(apiKey, model, promptText, images) {
+    const content = [{ type: 'text', text: promptText }];
+    images.forEach((img, idx) => {
+      content.push({ type: 'text', text: `--- Exam Paper Photo ${idx + 1} ---` });
+      content.push({
+        type: 'image_url',
+        image_url: {
+          url: `data:${img.mimeType};base64,${img.base64}`,
+          detail: 'high',
+        },
+      });
+    });
+
+    const body = {
+      model,
+      messages: [{ role: 'user', content }],
+      response_format: { type: 'json_object' },
+    };
+
+    // GPT-6 / GPT-5 reasoning models support reasoning_effort; GPT-4.1/4o use low temperature
+    if (/^(gpt-[56]|o[134])/.test(model)) {
+      body.reasoning_effort = 'medium';
+    } else {
+      body.temperature = 0.1;
+    }
+
+    const res = await gmPostJson(
+      'https://api.openai.com/v1/chat/completions',
+      { Authorization: `Bearer ${apiKey}` },
+      body,
+      90000
+    );
+    if (!res.ok) {
+      let errMsg = `HTTP ${res.status}`;
+      try {
+        errMsg = JSON.parse(res.text)?.error?.message || errMsg;
+      } catch (_) {}
+      const err = new Error(`OpenAI API Error (${res.status}): ${errMsg}`);
+      err.status = res.status;
+      throw err;
+    }
+    const data = JSON.parse(res.text);
+    return data?.choices?.[0]?.message?.content || '';
+  }
+
+  async function requestAnthropicModel(apiKey, model, promptText, images) {
+    const content = [{ type: 'text', text: promptText }];
+    images.forEach((img, idx) => {
+      content.push({ type: 'text', text: `--- Exam Paper Photo ${idx + 1} ---` });
+      content.push({
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: img.mimeType,
+          data: img.base64,
+        },
+      });
+    });
+
+    const body = {
+      model,
+      max_tokens: 4096,
+      messages: [{ role: 'user', content }],
+    };
+
+    const res = await gmPostJson(
+      'https://api.anthropic.com/v1/messages',
+      {
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+      },
+      body,
+      90000
+    );
+    if (!res.ok) {
+      let errMsg = `HTTP ${res.status}`;
+      try {
+        errMsg = JSON.parse(res.text)?.error?.message || errMsg;
+      } catch (_) {}
+      const err = new Error(`Claude API Error (${res.status}): ${errMsg}`);
+      err.status = res.status;
+      throw err;
+    }
+    const data = JSON.parse(res.text);
+    return (data?.content || []).map((c) => c.text || '').join('');
+  }
+
+  async function requestGeminiModel(apiKey, model, promptText, images) {
+    const parts = [{ text: promptText }];
     images.forEach((img, idx) => {
       parts.push({ text: `--- Exam Paper Photo ${idx + 1} ---` });
       parts.push({
@@ -767,70 +895,64 @@ Return STRICT JSON matching this exact schema:
       },
     };
 
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const res = await gmPostJson(url, { 'x-goog-api-key': apiKey }, body, 90000);
+    if (!res.ok) {
+      let errMsg = `HTTP ${res.status}`;
+      try {
+        errMsg = JSON.parse(res.text)?.error?.message || errMsg;
+      } catch (_) {}
+      const err = new Error(`Gemini API Error (${res.status}): ${errMsg}`);
+      err.status = res.status;
+      throw err;
+    }
+    const data = JSON.parse(res.text);
+    return (
+      data?.candidates?.[0]?.content?.parts
+        ?.filter((p) => !p.thought)
+        .map((p) => p.text || '')
+        .join('') || ''
+    );
+  }
+
+  async function callGeminiScan(images, rosterNames, totalQuestions, onStatus) {
+    const apiKey = (await storageGet(STORAGE_KEYS.API_KEY, '')).trim();
+    if (!apiKey) {
+      throw new Error('NO_API_KEY');
+    }
+
+    const provider = detectProviderFromKey(apiKey);
+    const providerDefaults = PROVIDER_MODELS[provider] || PROVIDER_MODELS.openai;
+    let savedModel = (await storageGet(STORAGE_KEYS.MODEL, providerDefaults[0])).trim();
+    // Auto-align model with the pasted API key's provider to prevent provider mismatch errors
+    if (!savedModel || detectProviderFromModel(savedModel) !== provider) {
+      savedModel = providerDefaults[0];
+      await storageSet(STORAGE_KEYS.MODEL, savedModel);
+    }
+
+    const modelsToTry = Array.from(new Set([savedModel, ...providerDefaults]));
+    const promptText = buildPrompt(rosterNames, totalQuestions);
+
     let lastError = null;
     for (let i = 0; i < modelsToTry.length; i++) {
       const model = modelsToTry[i];
       if (onStatus) {
         onStatus(i === 0 ? `កំពុងអានក្រដាសប្រឡង (${model})...` : `កំពុងសាកល្បងម៉ូដែលជំនួស (${model})...`);
       }
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
       try {
-        const res = await gmPostJson(url, { 'x-goog-api-key': apiKey }, body, 90000);
-        if (!res.ok) {
-          let errMsg = `HTTP ${res.status}`;
-          try {
-            const parsedErr = JSON.parse(res.text);
-            errMsg = parsedErr?.error?.message || errMsg;
-          } catch (_) {}
-          // Retry fallback model on 404/429/503
-          if ([404, 429, 500, 503].includes(res.status) && i < modelsToTry.length - 1) {
-            lastError = new Error(`${model}: ${errMsg}`);
-            continue;
-          }
-          throw new Error(`Gemini API Error (${res.status}): ${errMsg}`);
+        let rawText = '';
+        if (provider === 'openai') {
+          rawText = await requestOpenAiModel(apiKey, model, promptText, images);
+        } else if (provider === 'anthropic') {
+          rawText = await requestAnthropicModel(apiKey, model, promptText, images);
+        } else {
+          rawText = await requestGeminiModel(apiKey, model, promptText, images);
         }
-
-        const data = JSON.parse(res.text);
-        const rawText =
-          data?.candidates?.[0]?.content?.parts
-            ?.filter((p) => !p.thought)
-            .map((p) => p.text || '')
-            .join('') || '';
-        const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-        const parsed = JSON.parse(cleaned);
-
-        // Normalize answers map
-        const normAnswers = {};
-        if (parsed.answers && typeof parsed.answers === 'object') {
-          for (const [k, v] of Object.entries(parsed.answers)) {
-            const qKey = normalizeDigits(String(k)).replace(/[^\d]/g, '');
-            if (qKey) normAnswers[qKey] = normalizeChoice(v);
-          }
-        }
-
-        // Extra client-side safety match against roster
-        let matched = parsed.matched_student ? normalizeName(parsed.matched_student) : null;
-        if (rosterNames.length > 0) {
-          const exactOrFuzzy =
-            findBestStudentInList(matched, rosterNames) ||
-            findBestStudentInList(parsed.handwritten_name, rosterNames);
-          if (exactOrFuzzy) matched = exactOrFuzzy;
-        }
-
-        return {
-          modelUsed: model,
-          handwritten_name: parsed.handwritten_name || null,
-          matched_student: matched,
-          match_confidence: parsed.match_confidence || 'medium',
-          exam_date: parsed.exam_date || null,
-          answers: normAnswers,
-          uncertain_questions: Array.isArray(parsed.uncertain_questions)
-            ? parsed.uncertain_questions.map((n) => parseInt(normalizeDigits(n), 10)).filter((n) => !isNaN(n))
-            : [],
-        };
+        return parseScanJson(rawText, model, rosterNames);
       } catch (err) {
         lastError = err;
-        if (i === modelsToTry.length - 1) throw err;
+        const retryable = [400, 404, 429, 500, 502, 503].includes(err.status);
+        if (!retryable || i === modelsToTry.length - 1) throw err;
       }
     }
     throw lastError || new Error('Scan failed');
@@ -1113,15 +1235,26 @@ Return STRICT JSON matching this exact schema:
             <!-- Settings View -->
             <div id="plp-ai-settings-view" style="display:none;">
               <div class="plp-ai-card">
-                <label class="plp-ai-label">🔑 Gemini API Key (Google AI Studio)</label>
-                <input id="plp-ai-apikey-input" class="plp-ai-input" type="password" placeholder="Paste your Gemini API key here..." autocomplete="off" />
-                <label class="plp-ai-label">🤖 Gemini Model</label>
+                <label class="plp-ai-label">🔑 AI API Key (OpenAI / Gemini / Claude)</label>
+                <input id="plp-ai-apikey-input" class="plp-ai-input" type="password" placeholder="Paste sk-proj-... (OpenAI) or AQ... (Gemini) or sk-ant-... (Claude)" autocomplete="off" />
+                <label class="plp-ai-label">🤖 AI Model</label>
                 <select id="plp-ai-model-select" class="plp-ai-select">
-                  <option value="gemini-helium">gemini-helium (Recommended - Fastest + Highest Accuracy)</option>
-                  <option value="gemini-4-hydrogen">gemini-4-hydrogen (Gemini 4 High Accuracy)</option>
-                  <option value="gemini-4-neon">gemini-4-neon (Frontier - Paid Tier Only)</option>
-                  <option value="gemini-3.8-flash">gemini-3.8-flash (Fallback)</option>
-                  <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fast / Lite)</option>
+                  <optgroup label="OpenAI (ChatGPT)">
+                    <option value="gpt-6.1-terra">gpt-6.1-terra (Best Vision + Fast + Low Cost)</option>
+                    <option value="gpt-6-luna">gpt-6-luna (Ultra Cheap &amp; Fastest)</option>
+                    <option value="gpt-5.4-mini">gpt-5.4-mini (Balanced Fast Mini)</option>
+                    <option value="gpt-4.1-mini">gpt-4.1-mini (Lightweight Fallback)</option>
+                  </optgroup>
+                  <optgroup label="Google Gemini">
+                    <option value="gemini-helium">gemini-helium (Fastest + Highest Accuracy)</option>
+                    <option value="gemini-4-hydrogen">gemini-4-hydrogen (Gemini 4)</option>
+                    <option value="gemini-3.8-flash">gemini-3.8-flash (Fallback)</option>
+                    <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fast / Lite)</option>
+                  </optgroup>
+                  <optgroup label="Anthropic Claude">
+                    <option value="claude-haiku-4-5">claude-haiku-4-5 (Fast &amp; Cheap)</option>
+                    <option value="claude-sonnet-4-6">claude-sonnet-4-6 (High Accuracy)</option>
+                  </optgroup>
                 </select>
                 <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin-bottom:10px;">
                   <input id="plp-ai-filldate-chk" type="checkbox" checked />
@@ -1131,7 +1264,7 @@ Return STRICT JSON matching this exact schema:
                   <button id="plp-ai-save-settings-btn" class="plp-ai-btn plp-ai-btn-primary" type="button">💾 រក្សាទុក (Save)</button>
                   <button id="plp-ai-back-main-btn" class="plp-ai-btn plp-ai-btn-outline" type="button">ត្រឡប់ (Back)</button>
                 </div>
-                <div class="plp-ai-hint">Get a free API key at <b>aistudio.google.com/apikey</b>. Stored only on this phone.</div>
+                <div class="plp-ai-hint">Auto-detects OpenAI (<code>sk-</code>), Claude (<code>sk-ant-</code>), or Gemini keys. Stored only on this phone.</div>
               </div>
               <div class="plp-ai-card">
                 <div class="plp-ai-label" style="margin-bottom:6px;">🛠️ Debug (For Setup Help)</div>
@@ -1389,14 +1522,30 @@ Return STRICT JSON matching this exact schema:
     document.getElementById('plp-ai-settings-btn').addEventListener('click', () => toggleSettings());
     document.getElementById('plp-ai-back-main-btn').addEventListener('click', () => toggleSettings(false));
 
+    document.getElementById('plp-ai-apikey-input').addEventListener('input', (e) => {
+      const k = (e.target.value || '').trim();
+      if (!k) return;
+      const p = detectProviderFromKey(k);
+      const modelSel = document.getElementById('plp-ai-model-select');
+      if (modelSel && detectProviderFromModel(modelSel.value) !== p) {
+        modelSel.value = PROVIDER_MODELS[p][0];
+      }
+    });
+
     document.getElementById('plp-ai-save-settings-btn').addEventListener('click', async () => {
       const key = document.getElementById('plp-ai-apikey-input').value.trim();
-      const model = document.getElementById('plp-ai-model-select').value;
+      let model = document.getElementById('plp-ai-model-select').value;
+      if (key) {
+        const p = detectProviderFromKey(key);
+        if (detectProviderFromModel(model) !== p) {
+          model = PROVIDER_MODELS[p][0];
+        }
+      }
       const fillDate = document.getElementById('plp-ai-filldate-chk').checked ? 'true' : 'false';
       await storageSet(STORAGE_KEYS.API_KEY, key);
       await storageSet(STORAGE_KEYS.MODEL, model);
       await storageSet(STORAGE_KEYS.FILL_DATE, fillDate);
-      showToast('✅ បានរក្សាទុកការកំណត់រួចរាល់!');
+      showToast(`✅ បានរក្សាទុក (${model}) រួចរាល់!`);
       await toggleSettings(false);
     });
 
