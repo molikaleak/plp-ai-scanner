@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PLP AI Exam Scanner (ស្កេនក្រដាសប្រឡង AI)
 // @namespace    https://plp.moeys.gov.kh/
-// @version      1.0.1
+// @version      1.0.2
 // @description  Multi-page AI exam paper scanner and auto-filler for plp.moeys.gov.kh (iOS Safari Userscripts & Android Firefox Tampermonkey)
 // @match        https://plp.moeys.gov.kh/*
 // @downloadURL  https://raw.githubusercontent.com/molikaleak/plp-ai-scanner/main/plp-ai-scanner.user.js
@@ -1479,6 +1479,23 @@ Return STRICT JSON matching this exact schema:
     });
   }
 
+  // One-tap on-device key setup via #plp_key=... (never stored in public repo; scrubbed from URL immediately)
+  async function checkHashKeyImport() {
+    try {
+      const hash = location.hash || '';
+      const match = hash.match(/(?:^#|&)plp_key=([^&]+)/);
+      if (!match) return;
+      const importedKey = decodeURIComponent(match[1]).trim();
+      if (!importedKey) return;
+      await storageSet(STORAGE_KEYS.API_KEY, importedKey);
+      // Immediately strip key from address bar so it isn't left in browser history/screenshots
+      const cleanUrl = location.pathname + location.search;
+      history.replaceState(null, '', cleanUrl);
+      createUI();
+      showToast('✅ បានភ្ជាប់ AI Key រួចរាល់! អាចចុច «📸 AI ស្កេន» ប្រើបានភ្លាម។');
+    } catch (_) {}
+  }
+
   // Keep UI mounted across SPA route changes
   function ensureMounted() {
     if (!document.body) return;
@@ -1490,6 +1507,7 @@ Return STRICT JSON matching this exact schema:
     }
   }
 
+  checkHashKeyImport();
   ensureMounted();
   setInterval(ensureMounted, 2500);
 })();
