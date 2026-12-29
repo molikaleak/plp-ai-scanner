@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PLP AI Exam Scanner (ស្កេនក្រដាសប្រឡង AI)
 // @namespace    https://plp.moeys.gov.kh/
-// @version      1.2.0
+// @version      1.2.1
 // @description  Multi-page AI exam paper scanner and auto-filler for plp.moeys.gov.kh (OpenAI ChatGPT, Gemini, Claude — iOS Safari & Android Firefox)
 // @match        https://plp.moeys.gov.kh/*
 // @downloadURL  https://raw.githubusercontent.com/molikaleak/plp-ai-scanner/main/plp-ai-scanner.user.js
@@ -15,7 +15,7 @@
 // @connect      api.openai.com
 // @connect      generativelanguage.googleapis.com
 // @connect      api.anthropic.com
-// @run-at       document-idle
+// @run-at       document-start
 // ==/UserScript==
 
 (function () {
@@ -362,31 +362,63 @@
       const data = JSON.parse(rawJsonText);
       const found = [];
       const visit = (node, depth) => {
-        if (!node || depth > 6) return;
+        if (!node || depth > 8) return;
         if (Array.isArray(node)) {
           for (const item of node) visit(item, depth + 1);
           return;
         }
         if (typeof node === 'object') {
           let candidate = '';
-          if (typeof node.student_name === 'string') candidate = node.student_name;
-          else if (typeof node.full_name === 'string') candidate = node.full_name;
-          else if (typeof node.khmer_name === 'string') candidate = node.khmer_name;
-          else if (typeof node.name_kh === 'string') candidate = node.name_kh;
-          else if (typeof node.last_name === 'string' && typeof node.first_name === 'string') {
-            candidate = `${node.last_name} ${node.first_name}`;
-          } else if (
-            typeof node.name === 'string' &&
-            ('student_id' in node || 'studentId' in node || 'submitted' in node || 'answers' in node || 'score' in node || 'gender' in node)
-          ) {
-            candidate = node.name;
+          const strField = (...keys) => {
+            for (const k of keys) {
+              if (typeof node[k] === 'string' && node[k].trim()) return node[k].trim();
+            }
+            return '';
+          };
+          const direct = strField(
+            'student_name',
+            'studentName',
+            'full_name',
+            'fullName',
+            'khmer_name',
+            'khmerName',
+            'name_kh',
+            'nameKh',
+            'student_full_name',
+            'studentFullName'
+          );
+          if (direct) {
+            candidate = direct;
+          } else {
+            const last = strField('last_name', 'lastName', 'surname', 'family_name', 'familyName', 'last_name_kh', 'lastNameKh');
+            const first = strField('first_name', 'firstName', 'given_name', 'givenName', 'first_name_kh', 'firstNameKh');
+            if (last && first) {
+              candidate = `${last} ${first}`;
+            } else if (
+              typeof node.name === 'string' &&
+              ('student_id' in node ||
+                'studentId' in node ||
+                'submitted' in node ||
+                'isSubmitted' in node ||
+                'is_submitted' in node ||
+                'answers' in node ||
+                'score' in node ||
+                'gender' in node ||
+                'dob' in node ||
+                'date_of_birth' in node ||
+                'dateOfBirth' in node)
+            ) {
+              candidate = node.name;
+            }
           }
           if (candidate && /[\u1780-\u17FF]/.test(candidate)) {
             const clean = normalizeName(candidate);
             if (clean.length >= 2 && clean.length <= 50 && !IGNORE_UI_TEXTS.has(clean)) {
               found.push(clean);
-              if (node.submitted === true || node.is_submitted === true || node.status === 'submitted') {
+              if (node.submitted === true || node.is_submitted === true || node.isSubmitted === true || node.status === 'submitted') {
                 studentStatusMap.set(clean, 'បានបញ្ជូន');
+              } else if (typeof node.answered_count === 'number' && typeof node.total_questions === 'number') {
+                studentStatusMap.set(clean, `${node.answered_count}/${node.total_questions}`);
               }
             }
           }
@@ -398,6 +430,9 @@
       visit(data, 0);
       if (found.length >= 2) {
         saveRosterCache(found);
+        if (typeof refreshAllStudentDropdowns === 'function' && document.getElementById('plp-ai-pre-student-select')) {
+          refreshAllStudentDropdowns();
+        }
       }
     } catch (_) {}
   }
@@ -524,57 +559,84 @@
   function findStudentListRows() {
     const rows = [];
     const seenContainers = new Set();
-    const allEls = Array.from(document.querySelectorAll('*'));
+    if (!document.body) return rows;
 
-    for (const el of allEls) {
-      if (el.closest('#plp-ai-root')) continue;
-      if (el.children.length > 2) continue;
+    const statusRegexGlobal = /បានបញ្ជូន|\d{1,3}\s*\/\s*\d{1,3}/g;
+    const isSingleBadgeText = (str) => {
+      const t = normalizeDigits(String(str || '').trim());
+      return t === 'បានបញ្ជូន' || /^\d{1,3}\s*\/\s*\d{1,3}$/.test(t);
+    };
+
+    // Walk every text node directly so nested <span>/<svg>/<div> wrappers never break detection
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const badgeNodes = [];
+    let node;
+    while ((node = walker.nextNode())) {
+      const parent = node.parentElement;
+      if (!parent || parent.closest('#plp-ai-root')) continue;
+      const txt = normalizeDigits((node.nodeValue || '').trim());
+      if (!txt) continue;
+      if (isSingleBadgeText(txt)) {
+        badgeNodes.push({ el: parent, status: txt });
+      }
+    }
+
+    for (const badge of badgeNodes) {
+      let el = badge.el;
       if (!isVisible(el)) continue;
 
-      const badgeRect = el.getBoundingClientRect();
-      if (badgeRect.width > 160) continue;
+      // Climb up 1-6 levels to find the tightest row container that has:
+      // 1) a Khmer name, AND
+      // 2) ONLY 1 status badge inside it (prevents climbing into the entire list wrapper!)
+      let bestContainer = null;
+      let bestName = '';
+      let cur = el.parentElement;
+      for (let depth = 0; depth < 6 && cur && cur !== document.body; depth++) {
+        const rawText = normalizeDigits(cur.innerText || cur.textContent || '');
+        const badgeMatches = rawText.match(statusRegexGlobal) || [];
+        if (badgeMatches.length > 1) break; // Climbed too high (wrapping multiple students)
 
-      const txt = normalizeDigits((el.textContent || '').trim());
-      const isStatusBadge = txt === 'បានបញ្ជូន' || /^\d{1,3}\s*\/\s*\d{1,3}$/.test(txt);
-      if (!isStatusBadge) continue;
+        const nameCandidate = normalizeName(
+          rawText
+            .replace(/បានបញ្ជូន/g, '')
+            .replace(/\d{1,3}\s*\/\s*\d{1,3}/g, '')
+            .replace(/[<>▾▼⌄›»✓✔•]/g, '')
+        );
 
-      // Walk up 1-4 levels to find the clickable student row
-      let container = el.parentElement;
-      for (let depth = 0; depth < 4 && container && container !== document.body; depth++) {
-        const rect = container.getBoundingClientRect();
-        if (rect.width >= 160 && rect.height >= 30 && rect.height <= 110) {
-          const fullText = normalizeName(container.innerText || container.textContent || '');
-          const nameCandidate = normalizeName(
-            fullText
-              .replace(/បានបញ្ជូន/g, '')
-              .replace(/\d{1,3}\s*\/\s*\d{1,3}/g, '')
-              .replace(/[<>▾▼⌄›»]/g, '')
-          );
+        if (
+          nameCandidate.length >= 2 &&
+          nameCandidate.length <= 60 &&
+          /[\u1780-\u17FF]/.test(nameCandidate) &&
+          !IGNORE_UI_TEXTS.has(nameCandidate)
+        ) {
+          bestContainer = cur;
+          bestName = nameCandidate;
+          // Prefer stopping once we hit an actual clickable button/row/list item
           if (
-            nameCandidate.length >= 2 &&
-            nameCandidate.length <= 60 &&
-            !IGNORE_UI_TEXTS.has(nameCandidate) &&
-            !seenContainers.has(container)
+            cur.tagName === 'BUTTON' ||
+            cur.tagName === 'A' ||
+            cur.tagName === 'LI' ||
+            cur.tagName === 'TR' ||
+            cur.getAttribute('role') === 'button' ||
+            cur.getAttribute('role') === 'combobox' ||
+            cur.getAttribute('role') === 'option'
           ) {
-            const isDropdownTrigger =
-              container.tagName === 'SELECT' ||
-              Boolean(container.closest('select')) ||
-              container.getAttribute('role') === 'combobox' ||
-              container.getAttribute('aria-haspopup') === 'listbox';
-
-            seenContainers.add(container);
-            studentStatusMap.set(nameCandidate, txt);
-            rows.push({
-              name: nameCandidate,
-              status: txt,
-              el: container,
-              isDropdownTrigger,
-              top: rect.top,
-            });
             break;
           }
         }
-        container = container.parentElement;
+        cur = cur.parentElement;
+      }
+
+      if (bestContainer && bestName && !seenContainers.has(bestContainer)) {
+        seenContainers.add(bestContainer);
+        studentStatusMap.set(bestName, badge.status);
+        const rect = bestContainer.getBoundingClientRect();
+        rows.push({
+          name: bestName,
+          status: badge.status,
+          el: bestContainer,
+          top: rect.top,
+        });
       }
     }
 
@@ -591,19 +653,27 @@
     let studentDropdownEl = null;
     const mergedSet = new Set();
 
-    // Check native <select> first
-    const selects = Array.from(document.querySelectorAll('select')).filter(isVisible);
+    // Check ALL <select> elements (including visually hidden custom-styled ones!)
+    const selects = Array.from(document.querySelectorAll('select')).filter((s) => !s.closest('#plp-ai-root'));
     for (const sel of selects) {
       const opts = Array.from(sel.options)
-        .map((o) => normalizeName(o.textContent.replace(/បានបញ្ជូន/g, '').replace(/\d{1,3}\s*\/\s*\d{1,3}/g, '')))
-        .filter((t) => t.length >= 2 && !IGNORE_UI_TEXTS.has(t));
+        .map((o) => {
+          const raw = normalizeDigits(o.textContent || '');
+          const stM = raw.match(/បានបញ្ជូន|\d{1,3}\s*\/\s*\d{1,3}/);
+          const name = normalizeName(raw.replace(/បានបញ្ជូន/g, '').replace(/\d{1,3}\s*\/\s*\d{1,3}/g, ''));
+          if (name && stM) studentStatusMap.set(name, stM[0]);
+          return name;
+        })
+        .filter((t) => t.length >= 2 && /[\u1780-\u17FF]/.test(t) && !IGNORE_UI_TEXTS.has(t));
       if (opts.length >= 2) {
         opts.forEach((n) => mergedSet.add(n));
         studentDropdownEl = sel;
         const selectedOpt = sel.options[sel.selectedIndex];
         if (selectedOpt) {
           currentStudent = normalizeName(
-            selectedOpt.textContent.replace(/បានបញ្ជូន/g, '').replace(/\d{1,3}\s*\/\s*\d{1,3}/g, '')
+            normalizeDigits(selectedOpt.textContent || '')
+              .replace(/បានបញ្ជូន/g, '')
+              .replace(/\d{1,3}\s*\/\s*\d{1,3}/g, '')
           );
         }
         break;
@@ -614,7 +684,7 @@
       if (!currentStudent && studentRows.length > 0) {
         const topItem = studentRows[0];
         currentStudent = topItem.name;
-        studentDropdownEl = topItem.el;
+        studentDropdownEl = topItem.el.closest('button, [role="combobox"], [role="button"], select') || topItem.el;
       }
       if (currentStudent) mergedSet.add(currentStudent);
       for (const n of loadRosterCache()) mergedSet.add(n);
@@ -651,43 +721,54 @@
   }
 
   async function loadRosterFromPageDropdown() {
-    const ctx = getPageContext();
-    if (!ctx.studentDropdownEl || ctx.studentDropdownEl.tagName === 'SELECT') {
-      return ctx.rosterNames;
-    }
+    const backdrop = document.getElementById('plp-ai-backdrop');
+    const wasOpen = backdrop && backdrop.classList.contains('open');
+    // Temporarily hide our overlay so clicking the site's dropdown & measuring visibility works cleanly
+    if (wasOpen) backdrop.style.visibility = 'hidden';
+
     try {
-      // Briefly open the website's custom student dropdown, scrape all options, and close it
-      ctx.studentDropdownEl.click();
-      await sleep(400);
-      const scraped = [];
-      const items = Array.from(document.querySelectorAll('[role="option"], [role="menuitem"], li, button, div')).filter(isVisible);
-      for (const el of items) {
-        if (el.closest('#plp-ai-root')) continue;
-        if (el === ctx.studentDropdownEl || el.contains(ctx.studentDropdownEl)) continue;
-        const rect = el.getBoundingClientRect();
-        if (rect.height < 24 || rect.height > 80 || rect.width < 120) continue;
-        const raw = normalizeName(el.innerText || el.textContent || '');
-        const hasBadge = raw.includes('បានបញ្ជូន') || /\d{1,3}\s*\/\s*\d{1,3}/.test(raw);
-        if (!hasBadge) continue;
-        const statusMatch = raw.match(/បានបញ្ជូន|\d{1,3}\s*\/\s*\d{1,3}/);
-        const name = normalizeName(
-          raw
-            .replace(/បានបញ្ជូន/g, '')
-            .replace(/\d{1,3}\s*\/\s*\d{1,3}/g, '')
-            .replace(/[<>▾▼⌄›»✓✔]/g, '')
-        );
-        if (name.length >= 2 && name.length <= 50 && !IGNORE_UI_TEXTS.has(name)) {
-          scraped.push(name);
-          if (statusMatch) studentStatusMap.set(name, normalizeDigits(statusMatch[0]));
+      const ctx = getPageContext();
+      if (ctx.studentDropdownEl && ctx.studentDropdownEl.tagName !== 'SELECT') {
+        const trigger =
+          ctx.studentDropdownEl.closest('button, [role="combobox"], [aria-haspopup]') || ctx.studentDropdownEl;
+        trigger.click();
+        await sleep(450);
+
+        const scraped = [];
+        // 1. Check TreeWalker rows (catches options with status badges like "0/35" or "បានបញ្ជូន")
+        const openedRows = findStudentListRows();
+        for (const r of openedRows) scraped.push(r.name);
+
+        // 2. Also check standard listbox/option/menu items (even without status badges)
+        const optEls = Array.from(
+          document.querySelectorAll('[role="option"], [role="menuitem"], [role="listbox"] li, [role="listbox"] button, [role="listbox"] div')
+        ).filter(isVisible);
+        for (const el of optEls) {
+          if (el.closest('#plp-ai-root') || el === trigger || el.contains(trigger)) continue;
+          const raw = normalizeDigits(el.innerText || el.textContent || '');
+          const stM = raw.match(/បានបញ្ជូន|\d{1,3}\s*\/\s*\d{1,3}/);
+          const name = normalizeName(
+            raw
+              .replace(/បានបញ្ជូន/g, '')
+              .replace(/\d{1,3}\s*\/\s*\d{1,3}/g, '')
+              .replace(/[<>▾▼⌄›»✓✔]/g, '')
+          );
+          if (name.length >= 2 && name.length <= 50 && /[\u1780-\u17FF]/.test(name) && !IGNORE_UI_TEXTS.has(name)) {
+            scraped.push(name);
+            if (stM) studentStatusMap.set(name, stM[0]);
+          }
         }
+
+        // Close dropdown cleanly
+        trigger.click();
+        await sleep(150);
+        if (scraped.length > 0) saveRosterCache(scraped);
       }
-      // Close dropdown cleanly
-      ctx.studentDropdownEl.click();
-      await sleep(150);
-      if (scraped.length > 0) {
-        saveRosterCache(scraped);
-      }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      if (wasOpen && backdrop) backdrop.style.visibility = '';
+    }
+
     return getPageContext().rosterNames;
   }
 
@@ -2301,8 +2382,16 @@ Return STRICT JSON matching this exact schema:
     }
   }
 
-  checkHashKeyImport();
-  ensureMounted();
-  checkPendingCrossPageFill();
-  setInterval(ensureMounted, 2500);
+  function startUiWhenReady() {
+    checkHashKeyImport();
+    ensureMounted();
+    checkPendingCrossPageFill();
+    setInterval(ensureMounted, 2500);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startUiWhenReady, { once: true });
+  } else {
+    startUiWhenReady();
+  }
 })();
