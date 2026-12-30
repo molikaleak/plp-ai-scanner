@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PLP AI Exam Scanner (ស្កេនក្រដាសប្រឡង AI)
 // @namespace    https://plp.moeys.gov.kh/
-// @version      1.2.1
+// @version      1.3.0
 // @description  Multi-page AI exam paper scanner and auto-filler for plp.moeys.gov.kh (OpenAI ChatGPT, Gemini, Claude — iOS Safari & Android Firefox)
 // @match        https://plp.moeys.gov.kh/*
 // @downloadURL  https://raw.githubusercontent.com/molikaleak/plp-ai-scanner/main/plp-ai-scanner.user.js
@@ -430,7 +430,7 @@
       visit(data, 0);
       if (found.length >= 2) {
         saveRosterCache(found);
-        if (typeof refreshAllStudentDropdowns === 'function' && document.getElementById('plp-ai-pre-student-select')) {
+        if (typeof refreshAllStudentDropdowns === 'function' && document.getElementById('plp-ai-student-select')) {
           refreshAllStudentDropdowns();
         }
       }
@@ -1611,13 +1611,130 @@ Return STRICT JSON matching this exact schema:
       }
       .plp-ai-label { font-size: 13px; font-weight: 700; color: #334155; display: block; }
       .plp-ai-hint { font-size: 12px; color: #64748b; margin-top: 4px; }
+
+      /* Full-screen Live Multi-Page Camera Overlay */
+      #plp-ai-cam-overlay {
+        position: fixed;
+        inset: 0;
+        z-index: 1000002;
+        background: #000;
+        display: none;
+        flex-direction: column;
+        justify-content: space-between;
+        color: #fff;
+      }
+      #plp-ai-cam-overlay.open { display: flex; }
+      .plp-ai-cam-top {
+        position: relative;
+        z-index: 3;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 14px 16px;
+        padding-top: max(14px, env(safe-area-inset-top));
+        background: linear-gradient(180deg, rgba(0,0,0,0.78), rgba(0,0,0,0));
+      }
+      .plp-ai-cam-badge {
+        background: rgba(15, 118, 110, 0.92);
+        color: #fff;
+        padding: 6px 12px;
+        border-radius: 999px;
+        font-size: 14px;
+        font-weight: 700;
+      }
+      .plp-ai-cam-stage {
+        position: absolute;
+        inset: 0;
+        z-index: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #000;
+        overflow: hidden;
+      }
+      #plp-ai-cam-video {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+      }
+      #plp-ai-cam-preview-img {
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+        background: #000;
+        display: none;
+      }
+      .plp-ai-cam-guide {
+        position: absolute;
+        inset: 11% 6% 18% 6%;
+        border: 2px dashed rgba(255,255,255,0.55);
+        border-radius: 14px;
+        pointer-events: none;
+      }
+      .plp-ai-cam-bottom {
+        position: relative;
+        z-index: 3;
+        padding: 14px 16px;
+        padding-bottom: max(20px, env(safe-area-inset-bottom));
+        background: linear-gradient(0deg, rgba(0,0,0,0.88), rgba(0,0,0,0.35), rgba(0,0,0,0));
+      }
+      .plp-ai-cam-shutter-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      #plp-ai-shutter-btn {
+        width: 74px;
+        height: 74px;
+        border-radius: 50%;
+        border: 5px solid #fff;
+        background: rgba(255,255,255,0.22);
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        margin: 0 auto;
+        -webkit-tap-highlight-color: transparent;
+      }
+      #plp-ai-shutter-btn::after {
+        content: '';
+        width: 54px;
+        height: 54px;
+        border-radius: 50%;
+        background: #fff;
+        display: block;
+      }
+      #plp-ai-shutter-btn:active::after { transform: scale(0.88); }
+      .plp-ai-cam-review-bar {
+        display: none;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .plp-ai-cam-mini-thumbs {
+        display: flex;
+        gap: 6px;
+        overflow-x: auto;
+        margin-bottom: 10px;
+      }
+      .plp-ai-cam-mini-thumb {
+        width: 44px;
+        height: 56px;
+        border-radius: 6px;
+        overflow: hidden;
+        border: 2px solid rgba(255,255,255,0.8);
+        flex: 0 0 44px;
+      }
+      .plp-ai-cam-mini-thumb img { width: 100%; height: 100%; object-fit: cover; }
     `;
-    document.head.appendChild(style);
+    (document.head || document.documentElement).appendChild(style);
   }
 
   let selectedPhotos = []; // { base64, dataUrl, mimeType }
   let lastScanResult = null;
   let showSettings = false;
+  let activeCamStream = null;
+  let pendingCapturedPhoto = null;
 
   function showToast(msg, isError = false) {
     const t = document.getElementById('plp-ai-toast');
@@ -1640,6 +1757,38 @@ Return STRICT JSON matching this exact schema:
     root.innerHTML = `
       <button id="plp-ai-fab" type="button">📸 AI ស្កេន</button>
       <div id="plp-ai-toast"></div>
+
+      <!-- Full-screen Live Multi-Page Camera -->
+      <div id="plp-ai-cam-overlay">
+        <div class="plp-ai-cam-stage">
+          <video id="plp-ai-cam-video" autoplay playsinline muted></video>
+          <img id="plp-ai-cam-preview-img" alt="Captured page preview" />
+          <div id="plp-ai-cam-guide" class="plp-ai-cam-guide"></div>
+        </div>
+        <div class="plp-ai-cam-top">
+          <div id="plp-ai-cam-badge" class="plp-ai-cam-badge">📷 ទំព័រទី 1</div>
+          <button id="plp-ai-cam-close-btn" class="plp-ai-icon-btn" type="button" style="width:auto;padding:0 12px;font-size:14px;font-weight:700;">✕ បិទ</button>
+        </div>
+        <div class="plp-ai-cam-bottom">
+          <div id="plp-ai-cam-mini-thumbs" class="plp-ai-cam-mini-thumbs"></div>
+          <!-- Mode 1: Live Capture -->
+          <div id="plp-ai-cam-shutter-bar" class="plp-ai-cam-shutter-bar">
+            <button id="plp-ai-cam-done-early-btn" class="plp-ai-btn plp-ai-btn-success" style="flex:0 0 auto;width:auto;padding:10px 14px;font-size:13px;display:none;" type="button">✅ រួចរាល់</button>
+            <button id="plp-ai-shutter-btn" type="button" aria-label="Capture photo"></button>
+            <button id="plp-ai-cam-fallback-btn" class="plp-ai-icon-btn" style="width:auto;padding:0 12px;font-size:13px;font-weight:600;" type="button">🖼️ រូបភាព</button>
+          </div>
+          <!-- Mode 2: Post-Snap Confirmation (Add More Page vs Done) -->
+          <div id="plp-ai-cam-review-bar" class="plp-ai-cam-review-bar">
+            <div style="text-align:center;font-size:14px;font-weight:700;" id="plp-ai-cam-review-label">បានថតទំព័រទី 1 — ចង់ថតទំព័រទៀត ឬរួចរាល់?</div>
+            <div class="plp-ai-row">
+              <button id="plp-ai-cam-retake-btn" class="plp-ai-btn plp-ai-btn-outline" style="flex:0.8;background:rgba(255,255,255,0.16);color:#fff;border-color:rgba(255,255,255,0.4);" type="button">↩️ ថតម្តងទៀត</button>
+              <button id="plp-ai-cam-add-more-btn" class="plp-ai-btn plp-ai-btn-primary" style="flex:1.2;" type="button">➕ ថតទំព័រទៀត</button>
+            </div>
+            <button id="plp-ai-cam-done-scan-btn" class="plp-ai-btn plp-ai-btn-success" type="button">✅ រួចរាល់ — ស្កេនឥឡូវ (Done &amp; Scan)</button>
+          </div>
+        </div>
+      </div>
+
       <div id="plp-ai-backdrop">
         <div id="plp-ai-sheet">
           <div class="plp-ai-header">
@@ -1690,30 +1839,23 @@ Return STRICT JSON matching this exact schema:
               </div>
             </div>
 
-            <!-- Main Scanner View -->
+            <!-- Main Scanner View (Step 1: Subject + Scan -> Step 2: Select Student & Auto-Fill) -->
             <div id="plp-ai-main-view">
               <div id="plp-ai-context-bar" class="plp-ai-hint" style="margin-bottom:8px;"></div>
 
-              <div class="plp-ai-card">
+              <div class="plp-ai-card" style="padding:10px 12px;">
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
                   <label class="plp-ai-label" style="margin:0;">📚 មុខវិជ្ជា (Subject)</label>
                   <button id="plp-ai-link-subject-btn" class="plp-ai-btn plp-ai-btn-outline" style="flex:0;padding:4px 9px;font-size:12px;" type="button">📍 ភ្ជាប់ទំព័រនេះ</button>
                 </div>
-                <select id="plp-ai-subject-select" class="plp-ai-select" style="margin-bottom:8px;"></select>
-
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-                  <label class="plp-ai-label" style="margin:0;">👤 ជ្រើសរើសសិស្ស (Student)</label>
-                  <button id="plp-ai-refresh-roster-btn" class="plp-ai-btn plp-ai-btn-outline" style="flex:0;padding:4px 9px;font-size:12px;" type="button">🔄 ទាញបញ្ជី</button>
-                </div>
-                <select id="plp-ai-pre-student-select" class="plp-ai-select" style="margin-bottom:2px;"></select>
-                <div id="plp-ai-roster-hint" class="plp-ai-hint"></div>
+                <select id="plp-ai-subject-select" class="plp-ai-select" style="margin-bottom:0;"></select>
               </div>
 
               <div class="plp-ai-card">
-                <div class="plp-ai-label" style="margin-bottom:8px;">១. ថត ឬជ្រើសរូបក្រដាសប្រឡង (អាចដាក់ច្រើនទំព័រ)</div>
+                <div class="plp-ai-label" style="margin-bottom:8px;">១. ស្កេនក្រដាសប្រឡង (បើកកាមេរ៉ាម្តង ថតបានច្រើនទំព័រ)</div>
                 <div class="plp-ai-row">
-                  <button id="plp-ai-cam-btn" class="plp-ai-btn plp-ai-btn-primary" type="button">📷 ថតទំព័រ</button>
-                  <button id="plp-ai-gal-btn" class="plp-ai-btn plp-ai-btn-secondary" type="button">🖼️ ជ្រើសរូប</button>
+                  <button id="plp-ai-cam-btn" class="plp-ai-btn plp-ai-btn-primary" style="flex:1.4;padding:14px;font-size:15px;" type="button">📷 បើកកាមេរ៉ាថត</button>
+                  <button id="plp-ai-gal-btn" class="plp-ai-btn plp-ai-btn-secondary" style="flex:0.9;" type="button">🖼️ ជ្រើសរូប</button>
                 </div>
                 <input id="plp-ai-cam-input" type="file" accept="image/*" capture="environment" style="display:none;" />
                 <input id="plp-ai-gal-input" type="file" accept="image/*" multiple style="display:none;" />
@@ -1725,16 +1867,16 @@ Return STRICT JSON matching this exact schema:
                 </div>
               </div>
 
-              <button id="plp-ai-scan-btn" class="plp-ai-btn plp-ai-btn-primary" style="width:100%;padding:13px;font-size:15px;" type="button" disabled>
-                ✨ ២. អានឈ្មោះ និងចម្លើយ (Scan)
+              <button id="plp-ai-scan-btn" class="plp-ai-btn plp-ai-btn-primary" style="width:100%;padding:13px;font-size:15px;display:none;" type="button" disabled>
+                ✨ ស្កេនអានឈ្មោះ និងចម្លើយ (Scan Now)
               </button>
 
               <div id="plp-ai-status" class="plp-ai-status"></div>
 
-              <!-- Scan Result Preview -->
+              <!-- Step 2: Review, Select Student Name & Auto-Fill -->
               <div id="plp-ai-result-card" class="plp-ai-card" style="display:none;margin-top:12px;">
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-                  <label class="plp-ai-label" style="margin:0;">👤 សិស្សសម្រាប់បំពេញ (Student)</label>
+                  <label class="plp-ai-label" style="margin:0;">👤 ២. ជ្រើសរើស ឬផ្ទៀងផ្ទាត់ឈ្មោះសិស្ស (Student)</label>
                   <button id="plp-ai-refresh-roster-btn-2" class="plp-ai-btn plp-ai-btn-outline" style="flex:0;padding:4px 9px;font-size:12px;" type="button">🔄 ទាញបញ្ជី</button>
                 </div>
                 <select id="plp-ai-student-select" class="plp-ai-select"></select>
@@ -1786,6 +1928,7 @@ Return STRICT JSON matching this exact schema:
       container.style.display = 'none';
       actions.style.display = 'none';
       scanBtn.disabled = true;
+      scanBtn.style.display = 'none';
       return;
     }
 
@@ -1793,6 +1936,8 @@ Return STRICT JSON matching this exact schema:
     actions.style.display = 'flex';
     countEl.textContent = `បានជ្រើស ${selectedPhotos.length} ទំព័រ (Pages)`;
     scanBtn.disabled = false;
+    scanBtn.style.display = 'inline-flex';
+    scanBtn.textContent = `✨ ស្កេនអានឈ្មោះ និងចម្លើយ (${selectedPhotos.length} ទំព័រ)`;
 
     selectedPhotos.forEach((photo, idx) => {
       const div = document.createElement('div');
@@ -1891,25 +2036,12 @@ Return STRICT JSON matching this exact schema:
 
   function refreshAllStudentDropdowns(preferredValue = null) {
     const ctx = getPageContext();
-    const preSel = document.getElementById('plp-ai-pre-student-select');
     const resSel = document.getElementById('plp-ai-student-select');
-    const hint = document.getElementById('plp-ai-roster-hint');
-
-    const prevPre = preferredValue || preSel?.value || '__AUTO__';
-    populateStudentDropdown(preSel, ctx, { includeAuto: true, selectedValue: prevPre });
-
-    if (hint) {
-      if (ctx.rosterNames.length > 0) {
-        hint.textContent = `មានសិស្ស ${ctx.rosterNames.length} នាក់ក្នុងបញ្ជី — អាចជ្រើសឈ្មោះសិស្សដោយផ្ទាល់ ឬទុកស្វ័យប្រវត្តិ។`;
-      } else {
-        hint.textContent = `មិនទាន់មានបញ្ជីសិស្សទេ — សូមបើកទំព័រ «បញ្ចូលចម្លើយ» ឬចុច «🔄 ទាញបញ្ជី»។`;
-      }
-    }
 
     if (lastScanResult && resSel) {
       const targetVal =
         preferredValue ||
-        (prevPre && prevPre !== '__AUTO__' ? prevPre : null) ||
+        resSel.value ||
         lastScanResult.matched_student ||
         (ctx.isAnswerPage ? '__CURRENT__' : null);
       populateStudentDropdown(resSel, ctx, {
@@ -1924,14 +2056,12 @@ Return STRICT JSON matching this exact schema:
   function renderResultCard(result, ctx) {
     const card = document.getElementById('plp-ai-result-card');
     const sel = document.getElementById('plp-ai-student-select');
-    const preSel = document.getElementById('plp-ai-pre-student-select');
     const meta = document.getElementById('plp-ai-student-meta');
     const warn = document.getElementById('plp-ai-mismatch-warn');
     const summary = document.getElementById('plp-ai-ans-summary');
     const grid = document.getElementById('plp-ai-ans-grid');
 
-    const userPreChoice = preSel && preSel.value && preSel.value !== '__AUTO__' ? preSel.value : null;
-    const desiredStudent = userPreChoice || result.matched_student || (ctx.isAnswerPage ? '__CURRENT__' : null);
+    const desiredStudent = result.matched_student || (ctx.isAnswerPage ? '__CURRENT__' : null);
 
     populateStudentDropdown(sel, ctx, {
       includeAuto: false,
@@ -2016,6 +2146,9 @@ Return STRICT JSON matching this exact schema:
 
     renderGrid();
     card.style.display = 'block';
+    try {
+      card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } catch (_) {}
   }
 
   function populateSubjectDropdown(preferredSubId = null) {
@@ -2092,7 +2225,226 @@ Return STRICT JSON matching this exact schema:
     }
   }
 
+  function renderCamMiniThumbs() {
+    const strip = document.getElementById('plp-ai-cam-mini-thumbs');
+    if (!strip) return;
+    strip.innerHTML = '';
+    selectedPhotos.forEach((p, idx) => {
+      const box = document.createElement('div');
+      box.className = 'plp-ai-cam-mini-thumb';
+      box.innerHTML = `<img src="${p.dataUrl}" alt="Page ${idx + 1}" />`;
+      strip.appendChild(box);
+    });
+  }
+
+  function showCamLiveMode() {
+    pendingCapturedPhoto = null;
+    const video = document.getElementById('plp-ai-cam-video');
+    const preview = document.getElementById('plp-ai-cam-preview-img');
+    const guide = document.getElementById('plp-ai-cam-guide');
+    const shutterBar = document.getElementById('plp-ai-cam-shutter-bar');
+    const reviewBar = document.getElementById('plp-ai-cam-review-bar');
+    const badge = document.getElementById('plp-ai-cam-badge');
+    const doneEarlyBtn = document.getElementById('plp-ai-cam-done-early-btn');
+
+    if (video) video.style.display = 'block';
+    if (guide) guide.style.display = 'block';
+    if (preview) {
+      preview.style.display = 'none';
+      preview.removeAttribute('src');
+    }
+    if (shutterBar) shutterBar.style.display = 'flex';
+    if (reviewBar) reviewBar.style.display = 'none';
+
+    const count = selectedPhotos.length;
+    if (badge) {
+      badge.textContent = count > 0
+        ? `📷 ទំព័រទី ${count + 1} (បានថត ${count} ទំព័រ)`
+        : `📷 ទំព័រទី 1`;
+    }
+    if (doneEarlyBtn) {
+      doneEarlyBtn.style.display = 'inline-flex';
+      doneEarlyBtn.style.visibility = count > 0 ? 'visible' : 'hidden';
+      doneEarlyBtn.style.pointerEvents = count > 0 ? 'auto' : 'none';
+      doneEarlyBtn.textContent = `✅ រួចរាល់ (${count})`;
+    }
+    renderCamMiniThumbs();
+  }
+
+  function showCamReviewMode(photo) {
+    pendingCapturedPhoto = photo;
+    const video = document.getElementById('plp-ai-cam-video');
+    const preview = document.getElementById('plp-ai-cam-preview-img');
+    const guide = document.getElementById('plp-ai-cam-guide');
+    const shutterBar = document.getElementById('plp-ai-cam-shutter-bar');
+    const reviewBar = document.getElementById('plp-ai-cam-review-bar');
+    const badge = document.getElementById('plp-ai-cam-badge');
+    const reviewLabel = document.getElementById('plp-ai-cam-review-label');
+    const doneScanBtn = document.getElementById('plp-ai-cam-done-scan-btn');
+
+    const totalPages = selectedPhotos.length + 1;
+    if (video) video.style.display = 'none';
+    if (guide) guide.style.display = 'none';
+    if (preview) {
+      preview.src = photo.dataUrl;
+      preview.style.display = 'block';
+    }
+    if (shutterBar) shutterBar.style.display = 'none';
+    if (reviewBar) reviewBar.style.display = 'flex';
+    if (badge) badge.textContent = `✅ ទំព័រទី ${totalPages}`;
+    if (reviewLabel) {
+      reviewLabel.textContent = `បានថតទំព័រទី ${totalPages} — ចង់ថតទំព័រទៀត ឬរួចរាល់?`;
+    }
+    if (doneScanBtn) {
+      doneScanBtn.textContent = `✅ រួចរាល់ — ស្កេន ${totalPages} ទំព័រ (Done & Scan)`;
+    }
+    renderCamMiniThumbs();
+  }
+
+  function stopLiveCamera() {
+    pendingCapturedPhoto = null;
+    if (activeCamStream) {
+      try {
+        activeCamStream.getTracks().forEach((t) => t.stop());
+      } catch (_) {}
+      activeCamStream = null;
+    }
+    const video = document.getElementById('plp-ai-cam-video');
+    if (video) {
+      try {
+        video.pause();
+        video.srcObject = null;
+      } catch (_) {}
+    }
+    const overlay = document.getElementById('plp-ai-cam-overlay');
+    if (overlay) overlay.classList.remove('open');
+  }
+
+  async function openLiveCamera() {
+    const camInput = document.getElementById('plp-ai-cam-input');
+    const fallbackToNativeInput = () => {
+      if (camInput) {
+        camInput.value = '';
+        camInput.click();
+      }
+    };
+
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      fallbackToNativeInput();
+      return;
+    }
+
+    stopLiveCamera();
+    setStatus('info', 'កំពុងបើកកាមេរ៉ា...');
+
+    let stream = null;
+    try {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 2560 },
+            height: { ideal: 1920 },
+          },
+          audio: false,
+        });
+      } catch (e1) {
+        if (e1 && (e1.name === 'OverconstrainedError' || e1.name === 'ConstraintNotSatisfiedError')) {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: { ideal: 'environment' } },
+            audio: false,
+          });
+        } else {
+          throw e1;
+        }
+      }
+
+      activeCamStream = stream;
+      const video = document.getElementById('plp-ai-cam-video');
+      const overlay = document.getElementById('plp-ai-cam-overlay');
+      video.srcObject = stream;
+      video.setAttribute('playsinline', '');
+      video.muted = true;
+      await video.play().catch(() => {});
+
+      setStatus('', '');
+      overlay.classList.add('open');
+      showCamLiveMode();
+    } catch (err) {
+      stopLiveCamera();
+      setStatus('warn', '⚠️ មិនអាចបើកកាមេរ៉ាផ្ទាល់បានទេ — កំពុងបើកកាមេរ៉ាទូរស័ព្ទជំនួស...');
+      fallbackToNativeInput();
+    }
+  }
+
+  function captureLiveFrame() {
+    const video = document.getElementById('plp-ai-cam-video');
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      showToast('⏳ កាមេរ៉ាកំពុងបើក សូមរង់ចាំបន្តិច...', true);
+      return;
+    }
+
+    const maxDim = 2048;
+    let w = video.videoWidth;
+    let h = video.videoHeight;
+    if (w > maxDim || h > maxDim) {
+      const ratio = Math.min(maxDim / w, maxDim / h);
+      w = Math.round(w * ratio);
+      h = Math.round(h * ratio);
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx2d = canvas.getContext('2d');
+    ctx2d.drawImage(video, 0, 0, w, h);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    // Release canvas bitmap memory immediately (important on iOS Safari)
+    canvas.width = 1;
+    canvas.height = 1;
+
+    const base64 = dataUrl.split(',')[1];
+    showCamReviewMode({ base64, dataUrl, mimeType: 'image/jpeg' });
+  }
+
+  async function runAiScan() {
+    if (selectedPhotos.length === 0) return;
+    const scanBtn = document.getElementById('plp-ai-scan-btn');
+    if (scanBtn) scanBtn.disabled = true;
+    const resCard = document.getElementById('plp-ai-result-card');
+    if (resCard) resCard.style.display = 'none';
+    setStatus('info', `កំពុងអានក្រដាសប្រឡង ${selectedPhotos.length} ទំព័រដោយ AI...`);
+
+    const ctx = getPageContext();
+    const subSel = document.getElementById('plp-ai-subject-select');
+    const selectedSubLabel =
+      subSel && subSel.value && subSel.value !== '__AUTO__' ? getSubjectLabel(subSel.value) : '';
+
+    try {
+      const result = await callGeminiScan(
+        selectedPhotos,
+        ctx.rosterNames,
+        ctx.totalQuestions,
+        (msg) => setStatus('info', msg),
+        selectedSubLabel
+      );
+      lastScanResult = result;
+      setStatus('', '');
+      renderResultCard(result, getPageContext());
+    } catch (err) {
+      if (err.message === 'NO_API_KEY') {
+        setStatus('error', 'សូមដាក់ API Key ក្នុង ⚙️ Settings ជាមុន។');
+        await toggleSettings(true);
+      } else {
+        setStatus('error', '❌ មានបញ្ហា៖ ' + err.message);
+      }
+    } finally {
+      if (scanBtn) scanBtn.disabled = selectedPhotos.length === 0;
+    }
+  }
+
   function closeModal() {
+    stopLiveCamera();
     document.getElementById('plp-ai-backdrop').classList.remove('open');
   }
 
@@ -2161,13 +2513,46 @@ Return STRICT JSON matching this exact schema:
     const camInput = document.getElementById('plp-ai-cam-input');
     const galInput = document.getElementById('plp-ai-gal-input');
 
-    document.getElementById('plp-ai-cam-btn').addEventListener('click', () => {
-      camInput.value = '';
-      camInput.click();
-    });
+    // Single-open continuous live camera
+    document.getElementById('plp-ai-cam-btn').addEventListener('click', openLiveCamera);
     document.getElementById('plp-ai-gal-btn').addEventListener('click', () => {
       galInput.value = '';
       galInput.click();
+    });
+
+    document.getElementById('plp-ai-shutter-btn').addEventListener('click', captureLiveFrame);
+    document.getElementById('plp-ai-cam-retake-btn').addEventListener('click', () => {
+      showCamLiveMode();
+    });
+    document.getElementById('plp-ai-cam-add-more-btn').addEventListener('click', () => {
+      if (pendingCapturedPhoto) {
+        selectedPhotos.push(pendingCapturedPhoto);
+        renderThumbs();
+      }
+      showCamLiveMode();
+    });
+    document.getElementById('plp-ai-cam-done-scan-btn').addEventListener('click', async () => {
+      if (pendingCapturedPhoto) {
+        selectedPhotos.push(pendingCapturedPhoto);
+      }
+      stopLiveCamera();
+      renderThumbs();
+      await runAiScan();
+    });
+    document.getElementById('plp-ai-cam-done-early-btn').addEventListener('click', async () => {
+      stopLiveCamera();
+      renderThumbs();
+      await runAiScan();
+    });
+    document.getElementById('plp-ai-cam-fallback-btn').addEventListener('click', () => {
+      stopLiveCamera();
+      renderThumbs();
+      galInput.value = '';
+      galInput.click();
+    });
+    document.getElementById('plp-ai-cam-close-btn').addEventListener('click', () => {
+      stopLiveCamera();
+      renderThumbs();
     });
 
     camInput.addEventListener('change', (e) => handleFilesAdded(e.target.files));
@@ -2185,7 +2570,6 @@ Return STRICT JSON matching this exact schema:
       }
     };
 
-    document.getElementById('plp-ai-refresh-roster-btn').addEventListener('click', handleRefreshRoster);
     document.getElementById('plp-ai-refresh-roster-btn-2').addEventListener('click', handleRefreshRoster);
 
     document.getElementById('plp-ai-link-subject-btn').addEventListener('click', () => {
@@ -2206,16 +2590,6 @@ Return STRICT JSON matching this exact schema:
       showToast(`✅ បានភ្ជាប់ «${getSubjectLabel(sid)}» ទៅ ${curBase} រួចរាល់!`);
     });
 
-    document.getElementById('plp-ai-pre-student-select').addEventListener('change', (e) => {
-      const val = e.target.value;
-      const resSel = document.getElementById('plp-ai-student-select');
-      if (lastScanResult && resSel && val && val !== '__AUTO__') {
-        if (Array.from(resSel.options).some((o) => o.value === val)) {
-          resSel.value = val;
-        }
-      }
-    });
-
     document.getElementById('plp-ai-clear-photos-btn').addEventListener('click', () => {
       selectedPhotos = [];
       lastScanResult = null;
@@ -2224,40 +2598,7 @@ Return STRICT JSON matching this exact schema:
       renderThumbs();
     });
 
-    document.getElementById('plp-ai-scan-btn').addEventListener('click', async () => {
-      if (selectedPhotos.length === 0) return;
-      const scanBtn = document.getElementById('plp-ai-scan-btn');
-      scanBtn.disabled = true;
-      document.getElementById('plp-ai-result-card').style.display = 'none';
-      setStatus('info', 'កំពុងអានក្រដាសប្រឡងដោយ AI...');
-
-      const ctx = getPageContext();
-      const subSel = document.getElementById('plp-ai-subject-select');
-      const selectedSubLabel =
-        subSel && subSel.value && subSel.value !== '__AUTO__' ? getSubjectLabel(subSel.value) : '';
-
-      try {
-        const result = await callGeminiScan(
-          selectedPhotos,
-          ctx.rosterNames,
-          ctx.totalQuestions,
-          (msg) => setStatus('info', msg),
-          selectedSubLabel
-        );
-        lastScanResult = result;
-        setStatus('', '');
-        renderResultCard(result, ctx);
-      } catch (err) {
-        if (err.message === 'NO_API_KEY') {
-          setStatus('error', 'សូមដាក់ API Key ក្នុង ⚙️ Settings ជាមុន។');
-          await toggleSettings(true);
-        } else {
-          setStatus('error', '❌ មានបញ្ហា៖ ' + err.message);
-        }
-      } finally {
-        scanBtn.disabled = selectedPhotos.length === 0;
-      }
-    });
+    document.getElementById('plp-ai-scan-btn').addEventListener('click', runAiScan);
 
     document.getElementById('plp-ai-apply-btn').addEventListener('click', async () => {
       if (!lastScanResult) return;
@@ -2303,8 +2644,6 @@ Return STRICT JSON matching this exact schema:
           selectedPhotos = [];
           lastScanResult = null;
           renderThumbs();
-          const preSel = document.getElementById('plp-ai-pre-student-select');
-          if (preSel) preSel.value = '__AUTO__';
           document.getElementById('plp-ai-result-card').style.display = 'none';
           setStatus('', '');
           closeModal();
